@@ -1,3 +1,15 @@
+
+[Fork:memo]<BR>
+This repository is for modification of RVCRealtimeVST only.<BR>
+Mainly I modified it for to use it with DAW<BR>
+
+Currently the following fix were applied<BR>
+Fix: Audio plays with a delay when played back in a DAW<BR>
+Fix: Changes aren't correctly reflected during offline rendering (resulting in silence)<BR>
+Fix: Several UI improvements<BR>
+
+=====================================================================
+
 <div align="center">
 
 <h1>Retrieval-based-Voice-Conversion-WebUI</h1>
