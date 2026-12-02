@@ -27,6 +27,14 @@ constexpr uint32_t kOutputOffset = kHeaderBytes + kMaxFrames * sizeof(float);
 constexpr uint32_t kStatusTextOffset = 128;
 constexpr uint32_t kStatusTextBytes = 512;
 
+/** The worker block must stay larger than the measured inference time, otherwise the input ring
+    backlog grows every cycle and the plugin latency drifts by (inferMs - blockMs) per block. */
+constexpr float kBlockSafetyFactor = 1.35f;
+/** Output ring prefill slack on top of one block: absorbs inference jitter without doubling latency. */
+constexpr float kPrefillSafetyFactor = 1.2f;
+/** Upper bound of the automatically raised block, matching the Block parameter range. */
+constexpr float kMaxAutoBlockMs = 1000.0f;
+
 template <typename T>
 void writeAt(void* const base, const std::size_t offset, const T value)
 {
@@ -208,7 +216,7 @@ WorkerClient::WorkerClient()
     parameters_[kParamThreshold].store(-60.0f);
     parameters_[kParamBlockMs].store(130.0f);
     parameters_[kParamCrossfadeMs].store(80.0f);
-    parameters_[kParamExtraMs].store(2000.0f);
+    parameters_[kParamExtraMs].store(500.0f);
     parameters_[kParamF0Method].store(0.0f);
 
     paths_.model = RVC_DEFAULT_MODEL;
@@ -269,8 +277,10 @@ std::size_t WorkerClient::pushInput(const float* const samples, const std::size_
     if (!isReady())
         return 0;
     const std::size_t pushed = inputRing_.push(samples, count);
-    if (pushed != count)
+    if (pushed != count) {
         droppedBlocks_.fetch_add(1, std::memory_order_relaxed);
+        droppedFrames_.fetch_add(static_cast<uint32_t>(count - pushed), std::memory_order_relaxed);
+    }
     return pushed;
 }
 
@@ -300,13 +310,180 @@ void WorkerClient::setStatus(const int status, const std::string& text)
     statusText_ = text;
 }
 
-uint32_t WorkerClient::calculateBlockFrames() const noexcept
+uint32_t WorkerClient::zeroCrossFrames() const noexcept
+{
+    return static_cast<uint32_t>(std::max(1.0, std::floor(sampleRate_.load(std::memory_order_relaxed) / 100.0)));
+}
+
+uint32_t WorkerClient::quantizedFramesForMs(const double ms) const noexcept
 {
     const double sampleRate = sampleRate_.load(std::memory_order_relaxed);
     const double zc = std::max(1.0, std::floor(sampleRate / 100.0));
-    const double seconds = parameters_[kParamBlockMs].load(std::memory_order_relaxed) / 1000.0;
-    const auto frames = static_cast<uint32_t>(std::round(seconds * sampleRate / zc) * zc);
-    return std::clamp<uint32_t>(frames, static_cast<uint32_t>(zc), kMaxFrames);
+    const double frames = std::round(ms / 1000.0 * sampleRate / zc) * zc;
+    return static_cast<uint32_t>(std::max(zc, frames));
+}
+
+uint32_t WorkerClient::userBlockFrames() const noexcept
+{
+    return std::clamp<uint32_t>(quantizedFramesForMs(parameters_[kParamBlockMs].load(std::memory_order_relaxed)),
+                                zeroCrossFrames(), kMaxFrames);
+}
+
+/** Block actually sent to the worker: the requested value raised until inference stays faster than the
+    block it consumes. Without this, the input ring backlog (and therefore the plugin latency) grows
+    without bound whenever the GPU needs longer than block_ms per block. */
+uint32_t WorkerClient::effectiveBlockFrames() const noexcept
+{
+    const uint32_t requested = userBlockFrames();
+    const uint32_t upperBound = quantizedFramesForMs(kMaxAutoBlockMs);
+    const float inferMs = lastInferMs_.load(std::memory_order_relaxed);
+    if (inferMs <= 0.0f)
+        return requested;
+    const uint32_t lowerBound = quantizedFramesForMs(static_cast<double>(inferMs) * kBlockSafetyFactor);
+    return std::clamp<uint32_t>(std::max(requested, lowerBound), zeroCrossFrames(), std::min(upperBound, kMaxFrames));
+}
+
+uint32_t WorkerClient::crossfadeFrames() const noexcept
+{
+    // The worker sizes its analysis window with the SOLA overlap capped at 40 ms, and only that
+    // capped part is part of the chain delay. Keep this in sync with rvc_worker.py.
+    const uint32_t requested = quantizedFramesForMs(parameters_[kParamCrossfadeMs].load(std::memory_order_relaxed));
+    return std::min(requested, 4u * zeroCrossFrames());
+}
+
+/** Zeros prepended to the output ring. The pipeline needs P >= B + T to never run dry, capped at 2 B so
+    the reported latency cannot double. The Python chain adds crossfade + SOLA search on top, which is
+    why the reported latency is prefill + crossfade + search rather than 2 * block. */
+uint32_t WorkerClient::calculatePrefillFrames() const noexcept
+{
+    const uint32_t block = effectiveBlockFrames();
+    const uint32_t jitter = quantizedFramesForMs(static_cast<double>(lastInferMs_.load(std::memory_order_relaxed)) * kPrefillSafetyFactor);
+    return block + std::min(std::max(zeroCrossFrames(), jitter), block);
+}
+
+float WorkerClient::blockMs() const noexcept
+{
+    const double sampleRate = sampleRate_.load(std::memory_order_relaxed);
+    return static_cast<float>(blockFrames_.load(std::memory_order_relaxed) * 1000.0 / (sampleRate > 0.0 ? sampleRate : 48000.0));
+}
+
+bool WorkerClient::blockAutoRaised() const noexcept
+{
+    return blockFrames_.load(std::memory_order_relaxed) > userBlockFrames();
+}
+
+bool WorkerClient::waitForAudioIdle(const uint32_t timeoutMs) noexcept
+{
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    while (mAudioDepth_.load(std::memory_order_seq_cst) > 0) {
+        if (stopRequested_.load(std::memory_order_acquire))
+            return false;
+        if (std::chrono::steady_clock::now() > deadline)
+            return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+
+/** Drop everything in flight and re-prime the output ring with exactly the reported latency of zeros.
+    Safe because the audio callback guards its ring accesses with enterAudioSection()/leaveAudioSection(). */
+void WorkerClient::flushStream()
+{
+    ready_.store(false, std::memory_order_release);
+    if (!waitForAudioIdle(250))
+        return;                                        // retried on the next loop pass
+    inputRing_.resetUnsafe();
+    outputRing_.resetUnsafe();
+    const uint32_t prefill = calculatePrefillFrames();
+    prefillFrames_.store(prefill, std::memory_order_relaxed);
+    outputRing_.pushZeros(prefill);
+    latencyFrames_.store(prefill + crossfadeFrames() + plannedSearchFrames(), std::memory_order_relaxed);
+    ready_.store(true, std::memory_order_release);
+}
+
+bool WorkerClient::waitForStreamReset(const uint32_t timeoutMs) noexcept
+{
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    while (resetRequested_.load(std::memory_order_acquire)) {
+        if (stopRequested_.load(std::memory_order_acquire))
+            return false;
+        if (!enabled_.load(std::memory_order_acquire))
+            return true;                                 // nothing queued while the engine is off
+        if (std::chrono::steady_clock::now() > deadline)
+            return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+
+bool WorkerClient::waitUntilReady(const uint32_t timeoutMs) noexcept
+{
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    while (!isReady()) {
+        if (stopRequested_.load(std::memory_order_acquire))
+            return false;
+        if (status_.load(std::memory_order_acquire) == kStatusError)
+            return false;
+        if (std::chrono::steady_clock::now() > deadline)
+            return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    return true;
+}
+
+bool WorkerClient::pushInputWait(const float* const samples, const std::size_t count, const uint32_t timeoutMs, const std::size_t maxPendingFrames) noexcept
+{
+    std::size_t offset = 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    while (offset < count) {
+        if (stopRequested_.load(std::memory_order_acquire))
+            return false;
+        if (status_.load(std::memory_order_acquire) == kStatusError)
+            return false;
+        if (!isReady()) {
+            if (!waitUntilReady(timeoutMs))
+                return false;
+            continue;
+        }
+        // Pace the render thread with the worker: never queue more than the output prefill, otherwise
+        // the input backlog watchdog would start discarding audio that belongs to this render.
+        const std::size_t limit = maxPendingFrames != 0 ? maxPendingFrames : static_cast<std::size_t>(prefillFrames_.load(std::memory_order_relaxed));
+        std::size_t written = 0;
+        const std::size_t room = limit > inputRing_.readable() ? limit - inputRing_.readable() : 0;
+        if (room > 0) {
+            enterAudioSection();
+            written = inputRing_.push(samples + offset, std::min(count - offset, room));
+            leaveAudioSection();
+        }
+        offset += written;
+        if (offset < count)
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        if (std::chrono::steady_clock::now() > deadline)
+            return false;
+    }
+    return true;
+}
+
+std::size_t WorkerClient::popOutputWait(float* const samples, const std::size_t count, const uint32_t timeoutMs) noexcept
+{
+    std::size_t got = 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    while (got < count) {
+        if (stopRequested_.load(std::memory_order_acquire))
+            break;
+        if (!isReady())
+            break;                                     // the caller falls back to the dry signal
+        std::size_t read = 0;
+        enterAudioSection();
+        read = outputRing_.pop(samples + got, count - got);
+        leaveAudioSection();
+        got += read;
+        if (got < count)
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        if (std::chrono::steady_clock::now() > deadline)
+            break;
+    }
+    return got;
 }
 
 std::string WorkerClient::writeWorkerConfig(const Paths& paths, std::string& error) const
@@ -332,8 +509,8 @@ std::string WorkerClient::writeWorkerConfig(const Paths& paths, std::string& err
          << "  \"rvc_root\": \"" << jsonEscape(paths.rvcRoot) << "\",\n"
          << "  \"model_path\": \"" << jsonEscape(paths.model) << "\",\n"
          << "  \"index_path\": \"" << jsonEscape(paths.index) << "\",\n"
-         << "  \"sample_rate\": " << static_cast<uint32_t>(sampleRate_.load()) << ",\n"
-         << "  \"block_ms\": " << parameters_[kParamBlockMs].load() << ",\n"
+         << "  \"sample_rate\": " << static_cast<uint32_t>(sampleRate_.load() + 0.5) << ",\n"
+         << "  \"block_ms\": " << blockMs() << ",\n"
          << "  \"crossfade_ms\": " << parameters_[kParamCrossfadeMs].load() << ",\n"
          << "  \"extra_ms\": " << parameters_[kParamExtraMs].load() << "\n"
          << "}\n";
@@ -483,7 +660,9 @@ bool WorkerClient::processOneBlock()
     std::memcpy(static_cast<unsigned char*>(ipc_->view) + kInputOffset, requestBuffer_.data(), frames * sizeof(float));
     SetEvent(ipc_->requestEvent);
 
-    const DWORD timeout = std::max<DWORD>(5000, static_cast<DWORD>(parameters_[kParamBlockMs].load() * 8.0f));
+    // First blocks can trigger CUDA graph capture, so allow a generous timeout based on the
+    // effective (possibly raised) block rather than the requested one.
+    const DWORD timeout = std::max<DWORD>(8000, static_cast<DWORD>(blockMs() * 8.0f));
     const DWORD wait = WaitForSingleObject(ipc_->responseEvent, timeout);
     if (wait != WAIT_OBJECT_0) {
         setStatus(kStatusError, "RVC inference timed out");
@@ -491,6 +670,7 @@ bool WorkerClient::processOneBlock()
     }
     if (readAt<uint32_t>(ipc_->view, 16) != sequence) {
         droppedBlocks_.fetch_add(1, std::memory_order_relaxed);
+        droppedFrames_.fetch_add(frames, std::memory_order_relaxed);
         return true;
     }
 
@@ -501,10 +681,17 @@ bool WorkerClient::processOneBlock()
         return false;
     }
 
-    inferMs_.store(readAt<float>(ipc_->view, 56), std::memory_order_relaxed);
+    const float measured = readAt<float>(ipc_->view, 56);
+    inferMs_.store(measured, std::memory_order_relaxed);
+    const float previous = lastInferMs_.load(std::memory_order_relaxed);
+    lastInferMs_.store(previous <= 0.0f ? measured : 0.7f * previous + 0.3f * measured, std::memory_order_relaxed);
+    rtOverrun_.store(measured > blockMs() ? 1u : 0u, std::memory_order_relaxed);
+
     std::memcpy(responseBuffer_.data(), static_cast<unsigned char*>(ipc_->view) + kOutputOffset, frames * sizeof(float));
-    if (outputRing_.push(responseBuffer_.data(), frames) != frames)
+    if (outputRing_.push(responseBuffer_.data(), frames) != frames) {
         droppedBlocks_.fetch_add(1, std::memory_order_relaxed);
+        droppedFrames_.fetch_add(frames, std::memory_order_relaxed);
+    }
     return true;
 }
 
@@ -531,9 +718,13 @@ void WorkerClient::threadMain()
                 continue;
             }
             activeVersion = requestedVersion;
-            blockFrames_.store(calculateBlockFrames(), std::memory_order_relaxed);
-            latencyFrames_.store(blockFrames_.load() * 2, std::memory_order_relaxed);
+            blockFrames_.store(effectiveBlockFrames(), std::memory_order_relaxed);
+            prefillFrames_.store(calculatePrefillFrames(), std::memory_order_relaxed);
+            latencyFrames_.store(prefillFrames_.load() + crossfadeFrames() + plannedSearchFrames(),
+                                 std::memory_order_relaxed);
             droppedBlocks_.store(0, std::memory_order_relaxed);
+            droppedFrames_.store(0, std::memory_order_relaxed);
+            rtOverrun_.store(0, std::memory_order_relaxed);
             inferMs_.store(0.0f, std::memory_order_relaxed);
             if (!launchWorker(paths, activeVersion)) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(500));
@@ -541,15 +732,24 @@ void WorkerClient::threadMain()
             }
         }
 
+        if (resetRequested_.load(std::memory_order_acquire) && ready_.load(std::memory_order_acquire)) {
+            flushStream();                        // clears ready_ while it waits for the audio thread
+            if (ready_.load(std::memory_order_acquire))
+                resetRequested_.store(false, std::memory_order_release);
+        }
+
         if (!ready_.load(std::memory_order_acquire)) {
             const int workerState = readAt<int32_t>(ipc_->view, 8);
             const char* const workerText = reinterpret_cast<const char*>(static_cast<unsigned char*>(ipc_->view) + kStatusTextOffset);
             if (workerState == kStatusReady) {
-                inputRing_.resetUnsafe();
-                outputRing_.resetUnsafe();
-                outputRing_.pushZeros(latencyFrames_.load(std::memory_order_relaxed));
-                setStatus(kStatusReady, workerText[0] != '\0' ? workerText : "Ready");
-                ready_.store(true, std::memory_order_release);
+                // Clears both rings and re-primes the output with exactly the reported latency.
+                // If the audio callback is inside a ring access this returns without arming ready_,
+                // and the transition is retried on the next loop pass.
+                flushStream();
+                if (ready_.load(std::memory_order_acquire)) {
+                    resetRequested_.store(false, std::memory_order_release);
+                    setStatus(kStatusReady, workerText[0] != '\0' ? workerText : "Ready");
+                }
             } else if (workerState < 0) {
                 setStatus(kStatusError, workerText[0] != '\0' ? workerText : "Model load failed");
                 stopWorker();
@@ -570,6 +770,25 @@ void WorkerClient::threadMain()
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             continue;
+        }
+
+        // Latency watchdog: if inference cannot keep up, the input backlog would grow by
+        // (inferMs - blockMs) per cycle and the reported host compensation would no longer match.
+        // A healthy pipeline never holds more than the output prefill in the input ring, so trim back
+        // to that level as soon as the backlog exceeds prefill + half a block.
+        {
+            const std::size_t block = static_cast<std::size_t>(blockFrames_.load(std::memory_order_relaxed));
+            const std::size_t target = static_cast<std::size_t>(prefillFrames_.load(std::memory_order_relaxed));
+            const std::size_t limit = target + block / 2;
+            const std::size_t readable = inputRing_.readable();
+            if (readable > limit) {
+                const std::size_t dropped = inputRing_.discard(readable - target);
+                if (dropped > 0) {
+                    droppedBlocks_.fetch_add(1, std::memory_order_relaxed);
+                    droppedFrames_.fetch_add(static_cast<uint32_t>(dropped), std::memory_order_relaxed);
+                    rtOverrun_.store(1, std::memory_order_relaxed);
+                }
+            }
         }
 
         if (!processOneBlock()) {

@@ -2,16 +2,23 @@
 #include "IPlug_include_in_plug_src.h"
 #include "IPlugPaths.h"
 #include "IControls.h"
+#include "FileScan.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <cwctype>
+#include <functional>
 #include <string>
 #include <vector>
 
 #if defined(_WIN32)
 #include <windows.h>
 #endif
+
+using rvc::FileNameOf;
+using rvc::ScanDirectoryForExtension;
 
 namespace {
 
@@ -23,7 +30,16 @@ const IColor kMuted = IColor(255, 152, 155, 155);
 const IColor kAccent = IColor(255, 41, 151, 126);
 const IColor kAmber = IColor(255, 230, 160, 48);
 
-enum class PathRow { RvcRoot, Python, Model, Index };
+/** Offline render timeouts (ms). A render is allowed to run slower than wall clock, so waiting is
+    preferable to dropping audio, but every wait stays bounded so a dead worker cannot hang the host. */
+constexpr uint32_t kRenderReadyTimeoutMs = 240000;
+constexpr uint32_t kRenderPushTimeoutMs = 120000;
+constexpr uint32_t kRenderPopTimeoutMs = 120000;
+/** Timeouts used when the render mode was inferred instead of flagged by the host: still long enough
+    to keep a whole export converted, short enough that a misclassification cannot stall for minutes. */
+constexpr uint32_t kInferredReadyTimeoutMs = 60000;
+constexpr uint32_t kInferredPushTimeoutMs = 20000;
+constexpr uint32_t kInferredPopTimeoutMs = 20000;
 
 std::wstring SettingsFilePath(const bool createDirectory)
 {
@@ -96,6 +112,19 @@ bool Is64BitExecutable(const std::string& path)
       && binaryType == SCS_64BIT_BINARY;
 }
 
+/** the status detail line is drawn in a single row, so keep it inside the panel width */
+constexpr std::size_t kMaxStatusDetailChars = 92;
+
+/** Truncates a one line status string so it cannot run off the panel. */
+std::string ClampLine(const std::string& text, const std::size_t maxChars)
+{
+  if (text.size() <= maxChars)
+    return text;
+  if (maxChars <= 4)
+    return text.substr(0, maxChars);
+  return text.substr(0, maxChars - 3) + "...";
+}
+
 IVStyle MakeStyle()
 {
   return DEFAULT_STYLE
@@ -104,11 +133,47 @@ IVStyle MakeStyle()
     .WithColor(kPR, kText)
     .WithColor(kFR, IColor(255, 64, 68, 72))
     .WithLabelText(IText(13.f, kMuted, "Roboto-Regular", EAlign::Center))
-    .WithValueText(IText(14.f, kText, "Roboto-Regular", EAlign::Center))
+    // EVAlign::Bottom puts the current value under the slider. The default (Middle) draws it in the
+    // middle of the control, right on top of the slider track, which is what used to overlap.
+    .WithValueText(IText(13.f, kText, "Roboto-Regular", EAlign::Center, EVAlign::Bottom))
     .WithRoundness(0.15f)
-    .WithWidgetFrac(0.55f)
+    .WithWidgetFrac(0.75f)
     .WithDrawShadows(false)
     .WithDrawFrame(false);
+}
+
+enum EParamMenuItems { kMenuResetToDefault = 0, kMenuEnterValue = 1 };
+
+/** Adds the standard items to the right-click menu of any parameter control.
+    IGraphics routes right clicks on parameter linked controls through
+    IControl::CreateContextMenu / IControl::OnContextSelection, which does not touch the
+    parameter value itself (unlike IGraphics::CreatePopupMenu). */
+void BuildParamContextMenu(IPopupMenu& menu, const IParam* pParam)
+{
+  if (pParam == nullptr)
+    return;
+
+  WDL_String valueText;
+  pParam->GetDisplay(pParam->GetDefault(), false, valueText, true);
+
+  WDL_String label;
+  label.SetFormatted(64, "Reset to default: %s", valueText.Get());
+  const char* unit = pParam->GetLabel();
+  if (unit != nullptr && unit[0] != '\0') {
+    label.Append(" ");
+    label.Append(unit);
+  }
+
+  menu.AddItem(label.Get());
+  menu.AddItem("Enter value...");
+}
+
+void HandleParamContextSelection(IControl* pControl, int itemSelected)
+{
+  if (itemSelected == kMenuResetToDefault)
+    pControl->SetValueToDefault();
+  else if (itemSelected == kMenuEnterValue)
+    pControl->PromptUserInput();
 }
 
 class RVCSliderControl final : public IVSliderControl
@@ -121,11 +186,87 @@ public:
     ISliderControlBase::OnMouseDown(x, y, mod);
   }
 
+  // Double click resets to the parameter default (iPlug2 default behaviour, restored here because
+  // the value box used to open a text prompt instead).
   void OnMouseDblClick(float x, float y, const IMouseMod&) override
   {
-    if (mStyle.showValue && mValueBounds.Contains(x, y))
-      PromptUserInput(mValueBounds);
+    SetValueToDefault(GetValIdxForPos(x, y));
   }
+
+  void CreateContextMenu(IPopupMenu& menu) override { BuildParamContextMenu(menu, GetParam()); }
+  void OnContextSelection(int itemSelected) override { HandleParamContextSelection(this, itemSelected); }
+};
+
+class RVCToggleControl final : public IVToggleControl
+{
+public:
+  using IVToggleControl::IVToggleControl;
+
+  void OnMouseDblClick(float x, float y, const IMouseMod&) override
+  {
+    SetValueToDefault(GetValIdxForPos(x, y));
+  }
+
+  void CreateContextMenu(IPopupMenu& menu) override { BuildParamContextMenu(menu, GetParam()); }
+  void OnContextSelection(int itemSelected) override { HandleParamContextSelection(this, itemSelected); }
+};
+
+class RVCMenuButtonControl final : public IVMenuButtonControl
+{
+public:
+  using IVMenuButtonControl::IVMenuButtonControl;
+
+  void OnMouseDblClick(float x, float y, const IMouseMod&) override
+  {
+    SetValueToDefault(GetValIdxForPos(x, y));
+  }
+
+  void CreateContextMenu(IPopupMenu& menu) override { BuildParamContextMenu(menu, GetParam()); }
+  void OnContextSelection(int itemSelected) override { HandleParamContextSelection(this, itemSelected); }
+};
+
+/** Push button that runs an action opening a modal dialog.
+    IVButtonControl derives its "pressed" look from the control value: IButtonControlBase::OnMouseDown()
+    sets the value to 1 and only OnEndAnimation() puts it back to 0, which is done by the default
+    SplashClickActionFunc. The actions used here run a modal file dialog instead of starting an
+    animation, so the value would stay at 1 and the button would keep being filled with the pressed
+    colour (kPR, near white in this theme) after the first click. */
+class RVCActionButtonControl : public IVButtonControl
+{
+public:
+  RVCActionButtonControl(const IRECT& bounds, IActionFunction action, const char* label, const IVStyle& style)
+  : IVButtonControl(bounds, action, label, style, true)
+  {
+  }
+
+  void OnMouseDown(float x, float y, const IMouseMod& mod) override
+  {
+    IVButtonControl::OnMouseDown(x, y, mod);
+    SetValue(0.0);
+    SetDirty(false);   // repaint in the normal (unpressed) look, no parameter is involved
+  }
+};
+
+/** The single model folder button. Left click opens the ordinary file dialog, where picking any *.pth
+    identifies the model folder; right click re-scans the folder that was used last time. */
+class RVCModelFolderControl final : public RVCActionButtonControl
+{
+public:
+  RVCModelFolderControl(const IRECT& bounds, const char* label, const IVStyle& style, std::function<void(bool)> action)
+  : RVCActionButtonControl(bounds, [this](IControl*) { mAction(mRightClick); }, label, style)
+  , mAction(std::move(action))
+  {
+  }
+
+  void OnMouseDown(float x, float y, const IMouseMod& mod) override
+  {
+    mRightClick = mod.R != 0;
+    RVCActionButtonControl::OnMouseDown(x, y, mod);
+  }
+
+private:
+  std::function<void(bool)> mAction;
+  bool mRightClick = false;
 };
 
 const char* StatusName(const int status)
@@ -145,17 +286,20 @@ RVCRealtime::RVCRealtime(const InstanceInfo& info)
 : Plugin(info, MakeConfig(kNumParams, kNumPresets))
 {
   GetParam(kEngine)->InitBool("Engine", false);
-  GetParam(kPitch)->InitInt("Pitch", 12, -24, 24, "st");
+  GetParam(kPitch)->InitInt("Pitch", 0, -24, 24, "st");
   GetParam(kFormant)->InitDouble("Formant", 0.0, -12.0, 12.0, 0.01, "st");
   GetParam(kIndexRate)->InitDouble("Index", 0.0, 0.0, 1.0, 0.001);
   GetParam(kRmsMix)->InitDouble("RMS Mix", 0.5, 0.0, 1.0, 0.001);
   GetParam(kThreshold)->InitDouble("Gate", -60.0, -60.0, 0.0, 0.1, "dB");
   GetParam(kBlockMs)->InitInt("Block", 130, 20, 1000, "ms");
   GetParam(kCrossfadeMs)->InitInt("Crossfade", 80, 10, 100, "ms");
-  GetParam(kExtraMs)->InitInt("Context", 2000, 500, 3000, "ms");
+  GetParam(kExtraMs)->InitInt("Context", 1000, 500, 3000, "ms");
   GetParam(kF0Method)->InitEnum("F0 Method", 0, {"RMVPE", "FCPE", "PM"});
   GetParam(kDryWet)->InitDouble("Mix", 100.0, 0.0, 100.0, 0.1, "%");
   GetParam(kOutputGain)->InitDouble("Output", 0.0, -18.0, 12.0, 0.1, "dB");
+  // Manual trim of the latency reported to the host. Positive values make the DAW compensate more,
+  // i.e. the converted output is heard earlier; negative values reduce the compensation.
+  GetParam(kSyncOffset)->InitInt("Sync Offset", 0, -500, 1000, "ms");
 
   LoadUserConfiguration();
   if (mPythonPath.GetLength() == 0 && mRvcRoot.GetLength() > 0) {
@@ -165,8 +309,10 @@ RVCRealtime::RVCRealtime(const InstanceInfo& info)
   }
   const std::string modelDirectory = ParentDirectory(mModelPath.Get());
   const std::string indexDirectory = ParentDirectory(mIndexPath.Get());
-  mModelBrowseDirectory.Set(modelDirectory.empty() ? mRvcRoot.Get() : modelDirectory.c_str());
-  mIndexBrowseDirectory.Set(indexDirectory.empty() ? mRvcRoot.Get() : indexDirectory.c_str());
+  if (mModelBrowseDirectory.GetLength() == 0)
+    mModelBrowseDirectory.Set(modelDirectory.empty() ? mRvcRoot.Get() : modelDirectory.c_str());
+  if (mIndexBrowseDirectory.GetLength() == 0)
+    mIndexBrowseDirectory.Set(indexDirectory.empty() ? mRvcRoot.Get() : indexDirectory.c_str());
 
   mWorker.setPath(rvc::kStateModelPath, mModelPath.Get());
   mWorker.setPath(rvc::kStateIndexPath, mIndexPath.Get());
@@ -199,36 +345,43 @@ RVCRealtime::RVCRealtime(const InstanceInfo& info)
     graphics->AttachControl(new ITextControl(IRECT(560, 42, 750, 66), "0 ms / 0 drop",
                                               IText(12.f, IColor(255, 100, 104, 105), "Roboto-Regular", EAlign::Far)), kCtrlPerformance);
 
-    // Runtime and model paths
-    auto attachFileRow = [&](const float y, const char* label, const int textTag, const PathRow pathRow) {
-      const float rowHeight = 36.f;
+    // Runtime and model paths. RVC ROOT and PYTHON keep their own file dialog; the model folder is
+    // chosen with a single button that fills both MODEL and INDEX from that folder.
+    const float rowHeight = 36.f;
+    auto attachPathRow = [&](const float y, const char* label, const int textTag, const char* initial,
+                             const bool withButton) {
+      const float panelRight = withButton ? 692.f : 750.f;
       graphics->AttachControl(new ITextControl(IRECT(30, y, 92, y + rowHeight), label,
                                                 IText(13.f, kMuted, "Roboto-Regular", EAlign::Near)));
-      graphics->AttachControl(new IPanelControl(IRECT(96, y, 692, y + rowHeight), kPanel));
-      const char* initial = "";
-      switch (pathRow) {
-        case PathRow::RvcRoot: initial = mRvcRoot.Get(); break;
-        case PathRow::Python: initial = mPythonPath.Get(); break;
-        case PathRow::Model: initial = mModelPath.get_filepart(); break;
-        case PathRow::Index: initial = mIndexPath.get_filepart(); break;
-      }
-      graphics->AttachControl(new ITextControl(IRECT(110, y, 680, y + rowHeight), initial,
+      graphics->AttachControl(new IPanelControl(IRECT(96, y, panelRight, y + rowHeight), kPanel));
+      graphics->AttachControl(new ITextControl(IRECT(110, y, panelRight - 12.f, y + rowHeight), initial,
                                                 IText(12.f, kText, "Roboto-Regular", EAlign::Near)), textTag);
-      auto action = [this, graphics, pathRow](IControl*) {
-        switch (pathRow) {
-          case PathRow::RvcRoot: ChooseRvcRoot(graphics); break;
-          case PathRow::Python: ChoosePython(graphics); break;
-          case PathRow::Model: ChooseModel(graphics); break;
-          case PathRow::Index: ChooseIndex(graphics); break;
-        }
-      };
-      graphics->AttachControl(new IVButtonControl(IRECT(700, y, 750, y + rowHeight), action, "...",
-                                                  style.WithLabelText(IText(18.f, kText, "Roboto-Regular", EAlign::Center)), true));
     };
-    attachFileRow(100.f, "RVC ROOT", kCtrlRvcRoot, PathRow::RvcRoot);
-    attachFileRow(142.f, "PYTHON", kCtrlPythonPath, PathRow::Python);
-    attachFileRow(184.f, "MODEL", kCtrlModelName, PathRow::Model);
-    attachFileRow(226.f, "INDEX", kCtrlIndexName, PathRow::Index);
+    const IVStyle buttonStyle = style.WithLabelText(IText(15.f, kText, "Roboto-Regular", EAlign::Center));
+    auto attachButton = [&](const float y, const char* text, const char* tooltip, IActionFunction action) {
+      auto* button = new RVCActionButtonControl(IRECT(700.f, y, 750.f, y + rowHeight), action, text, buttonStyle);
+      button->SetTooltip(tooltip);
+      graphics->AttachControl(button);
+    };
+
+    attachPathRow(100.f, "RVC ROOT", kCtrlRvcRoot, mRvcRoot.Get(), true);
+    attachButton(100.f, "...", "Select the RVC installation folder.",
+                 [this, graphics](IControl*) { ChooseRvcRoot(graphics); });
+
+    attachPathRow(142.f, "PYTHON", kCtrlPythonPath, mPythonPath.Get(), true);
+    attachButton(142.f, "...", "Select python.exe.",
+                 [this, graphics](IControl*) { ChoosePython(graphics); });
+
+    attachPathRow(184.f, "MODEL", kCtrlModelName, mModelPath.get_filepart(), true);
+    {
+      auto* folderButton = new RVCModelFolderControl(IRECT(700.f, 184.f, 750.f, 184.f + rowHeight), "DIR",
+                                                     buttonStyle,
+                                                     [this](const bool rescanLast) { ChooseModelDirectory(rescanLast); });
+      folderButton->SetTooltip("Choose the model folder in the file dialog (pick any *.pth inside it): the first *.pth and the first *.index of that folder are set below. Right-click re-scans the folder used last time.");
+      graphics->AttachControl(folderButton);
+    }
+
+    attachPathRow(226.f, "INDEX", kCtrlIndexName, mIndexPath.get_filepart(), false);
     graphics->AttachControl(new ITextControl(IRECT(96, 266, 750, 290), "Select RVC root and Python runtime",
                                               IText(12.f, kAmber, "Roboto-Regular", EAlign::Near)), kCtrlStatusDetail);
 
@@ -240,8 +393,8 @@ RVCRealtime::RVCRealtime(const InstanceInfo& info)
       {kBlockMs, "BLOCK"}, {kCrossfadeMs, "CROSSFADE"}, {kExtraMs, "CONTEXT"}
     };
     const float gridLeft = 30.f, gridTop = 300.f;
-    const float cellWidth = 226.f, cellHeight = 62.f;
-    const float gapX = 21.f, gapY = 10.f;
+    const float cellWidth = 226.f, cellHeight = 74.f;
+    const float gapX = 21.f, gapY = 8.f;
     for (int i = 0; i < 9; ++i) {
       const int column = i % 3;
       const int row = i / 3;
@@ -253,17 +406,22 @@ RVCRealtime::RVCRealtime(const InstanceInfo& info)
                                                    sliders[i].label, style, true, EDirection::Horizontal));
     }
 
-    // Bottom row: F0 method, output gain, engine toggle — one shared baseline
-    const float bottomY = 566.f, bottomHeight = 44.f;
+    // Bottom row: F0 method, output gain, sync offset, engine toggle. The sliders need the extra
+    // height because their value text is drawn below the track.
+    const float bottomY = 548.f, bottomHeight = 58.f;
     graphics->AttachControl(new ITextControl(IRECT(30, bottomY, 100, bottomY + bottomHeight), "F0 METHOD",
                                               IText(12.f, kMuted, "Roboto-Regular", EAlign::Near)));
-    graphics->AttachControl(new IVMenuButtonControl(IRECT(104, bottomY, 236, bottomY + bottomHeight), kF0Method,
-                                                    "", style));
-    graphics->AttachControl(new IPanelControl(IRECT(258, bottomY, 560, bottomY + bottomHeight), kPanel));
-    graphics->AttachControl(new RVCSliderControl(IRECT(266, bottomY + 2, 552, bottomY + bottomHeight - 2), kOutputGain,
+    graphics->AttachControl(new RVCMenuButtonControl(IRECT(104, bottomY, 236, bottomY + bottomHeight), kF0Method,
+                                                     "", style));
+    graphics->AttachControl(new IPanelControl(IRECT(258, bottomY, 588, bottomY + bottomHeight), kPanel));
+    graphics->AttachControl(new RVCSliderControl(IRECT(266, bottomY + 2, 424, bottomY + bottomHeight - 2), kOutputGain,
                                                  "OUTPUT", style, true, EDirection::Horizontal));
-    graphics->AttachControl(new IVToggleControl(IRECT(600, bottomY, 750, bottomY + bottomHeight), kEngine,
-                                                "ENGINE", style));
+    graphics->AttachControl(new RVCSliderControl(IRECT(432, bottomY + 2, 580, bottomY + bottomHeight - 2), kSyncOffset,
+                                                 "SYNC", style, true, EDirection::Horizontal));
+    graphics->AttachControl(new RVCToggleControl(IRECT(600, bottomY, 750, bottomY + bottomHeight), kEngine,
+                                                 "ENGINE", style));
+    graphics->AttachControl(new ITextControl(IRECT(30, 612, 750, 628), "",
+                                             IText(11.f, kMuted, "Roboto-Regular", EAlign::Near)), kCtrlLatencyInfo);
   };
 #endif
 }
@@ -276,9 +434,26 @@ void RVCRealtime::OnReset()
   mWorker.setSampleRate(sampleRate);
   ResizeBuffers(blockSize, sampleRate);
   SyncParametersToWorker();
-  const int latency = CalculateLatencyFrames(GetParam(kBlockMs)->Value());
-  mTargetDelayFrames.store(latency, std::memory_order_relaxed);
-  SetLatency(latency);
+  ApplyLatency();
+  mWorker.requestStreamReset();
+}
+
+void RVCRealtime::ApplyLatency()
+{
+  const double sampleRate = GetSampleRate() > 0.0 ? GetSampleRate() : 48000.0;
+  // Chain delay = what the audio really spends inside the plugin (prefill + SOLA overlap + search).
+  // The dry path is aligned to it, so dry/wet stay coherent no matter what is reported to the host.
+  const int chain = static_cast<int>(mWorker.plannedLatencyFrames());
+  const int offset = static_cast<int>(std::llround(GetParam(kSyncOffset)->Value() * 0.001 * sampleRate));
+  mTargetDelayFrames.store(chain, std::memory_order_relaxed);
+
+  const int reported = std::max(0, chain + offset);
+  mReportedLatencyFrames = reported;
+  SetLatency(reported);
+  // Report enough tail so the host keeps rendering after the last input: the pipeline still holds the
+  // prefill plus up to one block of audio, and a render that ends early would lose that.
+  const int tail = std::max(reported, chain) + 2 * static_cast<int>(mWorker.blockFrames());
+  SetTailSize(tail);
 }
 
 void RVCRealtime::OnParamChange(const int paramIdx)
@@ -288,7 +463,8 @@ void RVCRealtime::OnParamChange(const int paramIdx)
   double value = GetParam(paramIdx)->Value();
   if (paramIdx == kDryWet)
     value /= 100.0;
-  mWorker.setParameter(static_cast<rvc::ParameterId>(paramIdx), static_cast<float>(value));
+  if (paramIdx != kEngine && paramIdx != kSyncOffset)
+    mWorker.setParameter(static_cast<rvc::ParameterId>(paramIdx), static_cast<float>(value));
   if (paramIdx == kEngine) {
     if (value >= 0.5) {
       std::string error;
@@ -307,15 +483,33 @@ void RVCRealtime::OnParamChange(const int paramIdx)
         mValidationMessage.Set("");
       }
       SaveUserConfiguration();
+      mActiveBlend = 0.0f;
+      mDryWrites = 0;
+      mRenderStalls = 0;
+      // The effective block may have been raised by the measured inference time, so refresh the
+      // latency the host compensates before the pipeline starts.
+      ApplyLatency();
       mWorker.setEnabled(true);
     } else {
       mWorker.setEnabled(false);
     }
   }
-  if (paramIdx == kBlockMs) {
-    const int latency = CalculateLatencyFrames(value);
-    mTargetDelayFrames.store(latency, std::memory_order_relaxed);
-    SetLatency(latency);
+  if (paramIdx == kBlockMs || paramIdx == kCrossfadeMs || paramIdx == kExtraMs) {
+    // Latency is only allowed to change while the engine is off: hosts query it once per
+    // activation (VST3 has no notification), so a mid-take change would desync the compensation.
+    if (!mSyncingParameters && mWorker.isReady() && GetParam(kEngine)->Bool()) {
+      GetParam(kEngine)->Set(0.0);
+      SendParameterValueFromAPI(kEngine, 0.0, false);
+      mWorker.setEnabled(false);
+      std::lock_guard<std::mutex> lock(mStateMutex);
+      mValidationMessage.Set("Block / Crossfade / Context changed: enable ENGINE again to apply the new latency.");
+    }
+    ApplyLatency();
+  }
+  if (paramIdx == kSyncOffset) {
+    // Pure host-facing trim: no pipeline change, so the engine can stay running. VST2 hosts get
+    // audioMasterIOChanged through SetLatency(); VST3 hosts re-read the latency on re-activation.
+    ApplyLatency();
   }
 }
 
@@ -341,16 +535,52 @@ void RVCRealtime::ProcessBlock(sample** inputs, sample** outputs, const int nFra
     }
   };
 
+  // The host flags offline processing on VST3 (processMode) and VST2 (process level), but some hosts
+  // export without doing so. The detector compares the sample advance with wall clock and ignores the
+  // time the plugin itself spends waiting for the worker. renderSuspect() (one fast gap) is enough to
+  // start waiting for the model, so the head of an export is never printed as dry audio again.
+  const bool hostOffline = GetRenderingOffline();
+  const bool inferredOffline = DetectOfflineRender(nFrames);
+  const bool blockMode = hostOffline || inferredOffline || mPacing.renderSuspect();
+  mRenderMode = blockMode;
+
   if (nFrames > static_cast<int>(mMonoInput.size())) {
+    if (!blockMode) {
+      passthrough();
+      return;
+    }
+    ResizeBuffers(nFrames, GetSampleRate()); // offline: allocating here is acceptable
+  }
+
+  const bool requested = GetParam(kEngine)->Bool();
+  if (!requested) {
+    mActiveBlend = std::max(0.0f, mActiveBlend - static_cast<float>(nFrames) / 1024.0f);
     passthrough();
     return;
   }
 
-  const bool requested = GetParam(kEngine)->Bool();
-  if (!requested || !mWorker.isReady()) {
+  bool workerReady = mWorker.isReady();
+  if (!workerReady && blockMode) {
+    // A render must not start before the model is loaded; emitting dry audio for the head of the
+    // export cannot be undone afterwards, so the render thread waits instead.
+    const auto readyWaitBegin = std::chrono::steady_clock::now();
+    workerReady = mWorker.waitUntilReady(hostOffline ? kRenderReadyTimeoutMs : kInferredReadyTimeoutMs);
+    mOwnWaitMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - readyWaitBegin).count();
+  }
+  if (!workerReady) {
     mActiveBlend = std::max(0.0f, mActiveBlend - static_cast<float>(nFrames) / 1024.0f);
+    if (blockMode)
+      ++mRenderStalls;
     passthrough();
     return;
+  }
+
+  if (blockMode) {
+    // OnReset (transport restart, sample rate change, activation) asks for a clean pipeline. A render
+    // must not start on audio left over from the live session, so wait for that flush to land.
+    const auto resetWaitBegin = std::chrono::steady_clock::now();
+    mWorker.waitForStreamReset(5000);
+    mOwnWaitMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - resetWaitBegin).count();
   }
 
   const sample* inL = inputs[0];
@@ -360,31 +590,68 @@ void RVCRealtime::ProcessBlock(sample** inputs, sample** outputs, const int nFra
 
   for (int frame = 0; frame < nFrames; ++frame)
     mMonoInput[static_cast<size_t>(frame)] = static_cast<float>(0.5 * (inL[frame] + inR[frame]));
-  mWorker.pushInput(mMonoInput.data(), static_cast<size_t>(nFrames));
-  const size_t wetRead = mWorker.popOutput(mWetOutput.data(), static_cast<size_t>(nFrames));
-  std::fill(mWetOutput.begin() + static_cast<ptrdiff_t>(wetRead),
-            mWetOutput.begin() + nFrames, 0.0f);
+
+  // Offline rendering advances much faster than wall clock, so the render thread waits for the
+  // worker instead of running past it. In realtime the non blocking path is kept.
+  std::size_t wetRead = 0;
+  const auto waitBegin = std::chrono::steady_clock::now();
+  if (blockMode) {
+    const uint32_t pushTimeout = hostOffline ? kRenderPushTimeoutMs : kInferredPushTimeoutMs;
+    const uint32_t popTimeout = hostOffline ? kRenderPopTimeoutMs : kInferredPopTimeoutMs;
+    // maxPendingFrames = 0 keeps at most the output prefill queued, which paces the render thread
+    // with the worker and prevents the backlog watchdog from discarding audio of this render.
+    if (mWorker.pushInputWait(mMonoInput.data(), static_cast<size_t>(nFrames), pushTimeout))
+      wetRead = mWorker.popOutputWait(mWetOutput.data(), static_cast<size_t>(nFrames), popTimeout);
+  } else {
+    mWorker.enterAudioSection();
+    mWorker.pushInput(mMonoInput.data(), static_cast<size_t>(nFrames));
+    wetRead = mWorker.popOutput(mWetOutput.data(), static_cast<size_t>(nFrames));
+    mWorker.leaveAudioSection();
+  }
+  mOwnWaitMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waitBegin).count();
+
+  const bool useWet = wetRead > 0;
+  if (blockMode && !useWet)
+    ++mRenderStalls;
+  const bool wetComplete = wetRead == static_cast<size_t>(nFrames);
+  if (!wetComplete)
+    std::fill(mWetOutput.begin() + static_cast<ptrdiff_t>(wetRead),
+              mWetOutput.begin() + nFrames, 0.0f);
 
   const float mix = static_cast<float>(GetParam(kDryWet)->Value() / 100.0);
   const float gain = static_cast<float>(std::pow(10.0, GetParam(kOutputGain)->Value() / 20.0));
-  const int maxDelay = static_cast<int>(mDryDelay.size() / 2);
+  const int maxDelay = std::max(2, static_cast<int>(mDryDelay.size() / 2));
   const int delay = std::clamp(mTargetDelayFrames.load(std::memory_order_relaxed), 0, maxDelay - 1);
   const int readPosition = (mDryWritePosition + maxDelay - delay) % maxDelay;
-  mActiveBlend = std::min(1.0f, mActiveBlend + static_cast<float>(nFrames) / 2048.0f);
+  const bool dryPrimed = mDryWrites >= static_cast<uint64_t>(delay);
+  const float blend = mActiveBlend;
+
+  // A starved pipeline is never mixed in as silence: the wet branch is dropped and the dry signal
+  // is taken from the delay line (phase correct) or straight through at the start of a take.
+  const float wetWeight = useWet ? blend * mix : 0.0f;
+  const float dryDelayedWeight = useWet ? blend * (1.0f - mix) + (1.0f - blend) : (dryPrimed ? 1.0f : 0.0f);
+  const float rawWeight = 1.0f - wetWeight - dryDelayedWeight;
 
   for (int frame = 0; frame < nFrames; ++frame) {
     const int write = (mDryWritePosition + frame) % maxDelay;
     const int read = (readPosition + frame) % maxDelay;
-    mDryDelay[static_cast<size_t>(write) * 2] = static_cast<float>(inL[frame]);
-    mDryDelay[static_cast<size_t>(write) * 2 + 1] = static_cast<float>(inR[frame]);
+    const float dryL = static_cast<float>(inL[frame]);
+    const float dryR = static_cast<float>(inR[frame]);
+    mDryDelay[static_cast<size_t>(write) * 2] = dryL;
+    mDryDelay[static_cast<size_t>(write) * 2 + 1] = dryR;
+    const float delayedL = mDryDelay[static_cast<size_t>(read) * 2];
+    const float delayedR = mDryDelay[static_cast<size_t>(read) * 2 + 1];
     const float wet = mWetOutput[static_cast<size_t>(frame)] * gain;
-    const float processedL = mDryDelay[static_cast<size_t>(read) * 2] * (1.0f - mix) + wet * mix;
-    const float processedR = mDryDelay[static_cast<size_t>(read) * 2 + 1] * (1.0f - mix) + wet * mix;
-    outL[frame] = static_cast<sample>(inL[frame] * (1.0f - mActiveBlend) + processedL * mActiveBlend);
+    outL[frame] = static_cast<sample>(rawWeight * dryL + dryDelayedWeight * delayedL + wetWeight * wet);
     if (outR)
-      outR[frame] = static_cast<sample>(inR[frame] * (1.0f - mActiveBlend) + processedR * mActiveBlend);
+      outR[frame] = static_cast<sample>(rawWeight * dryR + dryDelayedWeight * delayedR + wetWeight * wet);
   }
   mDryWritePosition = (mDryWritePosition + nFrames) % maxDelay;
+  mDryWrites += static_cast<uint64_t>(nFrames);
+  if (useWet)
+    mActiveBlend = std::min(1.0f, blend + static_cast<float>(nFrames) / 2048.0f);
+  else
+    mActiveBlend = std::max(0.0f, blend - static_cast<float>(nFrames) / 1024.0f);
 
   // Copy to any extra connected outputs beyond stereo.
   for (int channel = 2; channel < nOut; ++channel)
@@ -397,17 +664,48 @@ void RVCRealtime::OnIdle()
 #if IPLUG_EDITOR
   if (GetUI() == nullptr)
     return;
-  std::string validationMessage;
+  std::string validationMessage, statusNote;
   {
     std::lock_guard<std::mutex> lock(mStateMutex);
     validationMessage = mValidationMessage.Get();
+    statusNote = mStatusNote.Get();
   }
+  const double sampleRate = GetSampleRate() > 0.0 ? GetSampleRate() : 48000.0;
+  std::string detailText = validationMessage.empty() ? mWorker.statusText() : validationMessage;
+  if (validationMessage.empty()) {
+    if (mWorker.blockAutoRaised())
+      detailText += " | block raised to " + std::to_string(static_cast<int>(mWorker.blockMs() + 0.5f)) + " ms for this GPU";
+    else if (mWorker.realtimeOverrun())
+      detailText += " | inference slower than block: increase Block or reduce Context";
+    if (!statusNote.empty())
+      detailText += " | " + statusNote;
+  }
+  detailText = ClampLine(detailText, kMaxStatusDetailChars);
   if (auto* status = GetUI()->GetControlWithTag(kCtrlStatus))
     status->As<ITextControl>()->SetStr(validationMessage.empty() ? StatusName(mWorker.status()) : "CONFIG ERROR");
   if (auto* detail = GetUI()->GetControlWithTag(kCtrlStatusDetail))
-    detail->As<ITextControl>()->SetStr(validationMessage.empty() ? mWorker.statusText().c_str() : validationMessage.c_str());
+    detail->As<ITextControl>()->SetStr(detailText.c_str());
   if (auto* performance = GetUI()->GetControlWithTag(kCtrlPerformance))
-    performance->As<ITextControl>()->SetStrFmt(80, "%.0f ms / %.0f drop", mWorker.inferMs(), mWorker.droppedBlocks());
+    performance->As<ITextControl>()->SetStrFmt(96, "%.0f ms inf / %.0f drop / lat %.0f ms",
+        mWorker.inferMs(), mWorker.droppedFrames(), 1000.0 * mReportedLatencyFrames / sampleRate);
+  if (auto* info = GetUI()->GetControlWithTag(kCtrlLatencyInfo)) {
+    char mode[64];
+    if (!mRenderMode)
+      snprintf(mode, sizeof(mode), "LIVE MODE");
+    else if (mRenderStalls > 0)
+      snprintf(mode, sizeof(mode), "RENDER MODE (dry fallback x%d)", mRenderStalls);
+    else
+      snprintf(mode, sizeof(mode), "RENDER MODE");
+    info->As<ITextControl>()->SetStrFmt(256,
+        "reported %.0f ms = chain %.0f ms + offset %+.0f ms   |   block %.0f ms   |   queue in %d / out %d   |   %s",
+        1000.0 * mReportedLatencyFrames / sampleRate,
+        1000.0 * mWorker.plannedLatencyFrames() / sampleRate,
+        GetParam(kSyncOffset)->Value(),
+        static_cast<double>(mWorker.blockMs()),
+        static_cast<int>(mWorker.pendingInputFrames()),
+        static_cast<int>(mWorker.pendingOutputFrames()),
+        mode);
+  }
 #endif
 }
 
@@ -455,25 +753,40 @@ int RVCRealtime::UnserializeState(const IByteChunk& chunk, int startPos)
 
 void RVCRealtime::SyncParametersToWorker()
 {
+  mSyncingParameters = true;
   for (int i = 0; i < kNumParams; ++i)
     OnParamChange(i);
+  mSyncingParameters = false;
 }
 
-int RVCRealtime::CalculateLatencyFrames(const double blockMs) const
+bool RVCRealtime::DetectOfflineRender(const int nFrames)
 {
+  // Some hosts export or freeze without setting the offline process level. Detect the sustained
+  // advance of more samples than wall clock passes. Time the plugin spent waiting for the worker is
+  // subtracted, otherwise a blocking render would measure as realtime and the mode would flip back
+  // and forth (which used to drop the converted signal from the export).
+  const auto now = std::chrono::steady_clock::now();
+  double elapsedMs = -1.0;
+  if (mLastProcessTime.time_since_epoch().count() != 0)
+    elapsedMs = std::chrono::duration<double, std::milli>(now - mLastProcessTime).count();
+  mLastProcessTime = now;
+
+  const double ownWaitMs = mOwnWaitMs;
+  mOwnWaitMs = 0.0;
   const double sampleRate = GetSampleRate() > 0.0 ? GetSampleRate() : 48000.0;
-  const double zc = std::max(1.0, std::floor(sampleRate / 100.0));
-  const int block = static_cast<int>(std::round(blockMs / 1000.0 * sampleRate / zc) * zc);
-  return block * 2;
+  return mPacing.update(elapsedMs, ownWaitMs, sampleRate, nFrames);
 }
 
 void RVCRealtime::ResizeBuffers(const int blockSize, const double sampleRate)
 {
+  const double rate = sampleRate > 0.0 ? sampleRate : 48000.0;
   const size_t scratch = static_cast<size_t>(std::max(blockSize, 131072));
   mMonoInput.assign(scratch, 0.0f);
   mWetOutput.assign(scratch, 0.0f);
-  mDryDelay.assign(static_cast<size_t>(std::max(1.0, sampleRate * 4.0)) * 2, 0.0f);
+  // Headroom for the largest latency this plugin can report (2 * max block + crossfade + search).
+  mDryDelay.assign(static_cast<size_t>(std::max(1.0, rate * 4.0)) * 2, 0.0f);
   mDryWritePosition = 0;
+  mDryWrites = 0;
   mActiveBlend = 0.0f;
 }
 
@@ -501,32 +814,70 @@ void RVCRealtime::ChoosePython(IGraphics* graphics)
   });
 }
 
-void RVCRealtime::ChooseModel(IGraphics* graphics)
+void RVCRealtime::ChooseModelDirectory(const bool rescanLastDirectory)
 {
-  WDL_String fileName, path(mModelBrowseDirectory.Get());
+  const std::string directory = mModelBrowseDirectory.GetLength() > 0 ? mModelBrowseDirectory.Get() : mRvcRoot.Get();
+
+  if (rescanLastDirectory) {
+    // right click: re-apply the folder that was used last time, no dialog
+    if (!directory.empty())
+      ApplyModelDirectory(directory);
+    return;
+  }
+
+  IGraphics* graphics = GetUI();
+  if (graphics == nullptr)
+    return;
+
+  // The same file dialog the "..." buttons use. Windows' Open dialog cannot return a folder, so the
+  // folder is identified by picking any *.pth inside it; the folder itself is what gets scanned.
+  WDL_String fileName, path(directory.c_str());
   if (path.GetLength() == 0)
     path.Set(mRvcRoot.Get());
   graphics->PromptForFile(fileName, path, EFileAction::Open, "pth",
                           [this](const WDL_String& selected, const WDL_String& selectedDirectory) {
-    if (selected.GetLength() > 0) {
-      mModelBrowseDirectory.Set(selectedDirectory.Get());
-      SetModelPath(selected.Get());
-    }
+    if (selected.GetLength() == 0)
+      return;
+    const std::string folder = selectedDirectory.GetLength() > 0 ? selectedDirectory.Get()
+                                                                : ParentDirectory(selected.Get());
+    if (!folder.empty())
+      ApplyModelDirectory(folder);
   });
 }
 
-void RVCRealtime::ChooseIndex(IGraphics* graphics)
+void RVCRealtime::ApplyModelDirectory(const std::string& directory)
 {
-  WDL_String fileName, path(mIndexBrowseDirectory.Get());
-  if (path.GetLength() == 0)
-    path.Set(mRvcRoot.Get());
-  graphics->PromptForFile(fileName, path, EFileAction::Open, "index",
-                          [this](const WDL_String& selected, const WDL_String& selectedDirectory) {
-    if (selected.GetLength() > 0) {
-      mIndexBrowseDirectory.Set(selectedDirectory.Get());
-      SetIndexPath(selected.Get());
-    }
-  });
+  const std::string folder = TrimTrailingSeparators(directory);
+  if (folder.empty()) {
+    SetStatusNote("Model folder: none selected.");
+    return;
+  }
+
+  mModelBrowseDirectory.Set(folder.c_str());
+  mIndexBrowseDirectory.Set(folder.c_str());
+
+  // first *.pth and first *.index of that folder (alphabetical). RVC sometimes keeps the index in a
+  // sub folder (assets/index/<name>), so a nested search is used when the folder itself has none.
+  mModelFiles = rvc::ScanDirectoryForExtension(folder, L"pth");
+  mIndexFiles = rvc::ScanDirectoryForExtension(folder, L"index");
+  if (mIndexFiles.empty())
+    mIndexFiles = rvc::ScanDirectoryTreeForExtension(folder, L"index");
+  SaveUserConfiguration();
+
+  if (mModelFiles.empty()) {
+    SetStatusNote("No *.pth model found in " + folder);
+    return;
+  }
+
+  SetModelPath(mModelFiles.front().c_str());
+  SetIndexPath(mIndexFiles.empty() ? "" : mIndexFiles.front().c_str());
+
+  WDL_String note;
+  note.SetFormatted(240, "folder has %d model(s) / %d index(es): %s + %s",
+                    static_cast<int>(mModelFiles.size()), static_cast<int>(mIndexFiles.size()),
+                    FileNameOf(mModelFiles.front()).c_str(),
+                    mIndexFiles.empty() ? "no index" : FileNameOf(mIndexFiles.front()).c_str());
+  SetStatusNote(note.Get());
 }
 
 void RVCRealtime::SetRvcRoot(const char* path)
@@ -583,6 +934,12 @@ void RVCRealtime::SetIndexPath(const char* path)
   UpdateFileLabels();
 }
 
+void RVCRealtime::SetStatusNote(const std::string& note)
+{
+  std::lock_guard<std::mutex> lock(mStateMutex);
+  mStatusNote.Set(note.c_str());
+}
+
 void RVCRealtime::StopEngineForPathChange()
 {
   mWorker.setEnabled(false);
@@ -622,27 +979,35 @@ void RVCRealtime::LoadUserConfiguration()
   const std::string python = ReadSetting(L"PythonPath");
   const std::string model = ReadSetting(L"ModelPath");
   const std::string index = ReadSetting(L"IndexPath");
+  const std::string modelDir = ReadSetting(L"ModelDir");
+  const std::string indexDir = ReadSetting(L"IndexDir");
   if (!root.empty()) mRvcRoot.Set(root.c_str());
   if (!python.empty()) mPythonPath.Set(python.c_str());
   if (!model.empty()) mModelPath.Set(model.c_str());
   if (!index.empty()) mIndexPath.Set(index.c_str());
+  if (!modelDir.empty()) mModelBrowseDirectory.Set(modelDir.c_str());
+  if (!indexDir.empty()) mIndexBrowseDirectory.Set(indexDir.c_str());
 }
 
 void RVCRealtime::SaveUserConfiguration() const
 {
-  std::string root, python, model, index;
+  std::string root, python, model, index, modelDir, indexDir;
   {
     std::lock_guard<std::mutex> lock(mStateMutex);
     root = mRvcRoot.Get();
     python = mPythonPath.Get();
     model = mModelPath.Get();
     index = mIndexPath.Get();
+    modelDir = mModelBrowseDirectory.Get();
+    indexDir = mIndexBrowseDirectory.Get();
   }
   const std::wstring settingsPath = SettingsFilePath(true);
   WriteSetting(settingsPath, L"RvcRoot", root);
   WriteSetting(settingsPath, L"PythonPath", python);
   WriteSetting(settingsPath, L"ModelPath", model);
   WriteSetting(settingsPath, L"IndexPath", index);
+  WriteSetting(settingsPath, L"ModelDir", modelDir);
+  WriteSetting(settingsPath, L"IndexDir", indexDir);
 }
 
 void RVCRealtime::UpdateFileLabels()

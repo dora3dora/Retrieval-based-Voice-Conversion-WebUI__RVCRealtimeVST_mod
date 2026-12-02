@@ -68,6 +68,12 @@ int main(int argc, char** argv)
     effect->dispatcher(effect, effSetBlockSize, 0, frames, nullptr, 0.0f);
     effect->dispatcher(effect, effMainsChanged, 0, 1, nullptr, 0.0f);
 
+    // Reported latency must be prefill + SOLA overlap + SOLA search. With the defaults
+    // (Block 130 ms, Crossfade 80 ms capped to 40 ms, 48 kHz, no measurements yet):
+    // prefill = 6240 + 480, SOLA = 1920, search = 480.
+    const VstInt32 reportedLatency = effect->initialDelay;
+    constexpr VstInt32 expectedLatency = 6240 + 480 + 1920 + 480;
+
     std::vector<float> left(frames);
     std::vector<float> right(frames);
     std::vector<float> outputLeft(frames, -10.0f);
@@ -94,14 +100,17 @@ int main(int argc, char** argv)
     effect->dispatcher(effect, effClose, 0, 0, nullptr, 0.0f);
     FreeLibrary(module);
 
-    if (inputsCount != 2 || outputsCount != 2 || paramsCount != 12 || maxError > 1e-6f) {
+    if (inputsCount != 2 || outputsCount != 2 || paramsCount != 13 || maxError > 1e-6f
+        || reportedLatency != expectedLatency) {
         std::cerr << "Unexpected VST2 behavior: inputs=" << inputsCount
                   << " outputs=" << outputsCount << " params=" << paramsCount
-                  << " max_error=" << maxError << '\n';
+                  << " dry_max_error=" << maxError
+                  << " latency=" << reportedLatency << " expected_latency=" << expectedLatency << '\n';
         return EXIT_FAILURE;
     }
 
     std::cout << "VST2 OK inputs=" << inputsCount << " outputs=" << outputsCount
-              << " params=" << paramsCount << " dry_max_error=" << maxError << '\n';
+              << " params=" << paramsCount << " dry_max_error=" << maxError
+              << " latency=" << reportedLatency << '\n';
     return EXIT_SUCCESS;
 }

@@ -54,15 +54,21 @@ int main(const int argc, char** argv)
     }
 
     const std::size_t frames = worker.blockFrames();
+    const std::size_t prefill = worker.prefillFrames();
+    const std::size_t reportedLatency = worker.latencyFrames();
   std::vector<float> input(frames * blockCount);
   for (std::size_t i = 0; i < input.size(); ++i)
       input[i] = static_cast<float>(0.1 * std::sin(2.0 * pi * frequency * static_cast<double>(i) / sampleRate));
+
+  // Impulse used to measure the end to end group delay of ring + worker + SOLA chain.
+  const std::size_t impulseIndex = input.size() / 2;
+  input[impulseIndex] = 1.0f;
 
     if (worker.pushInput(input.data(), input.size()) != input.size()) {
         std::cerr << "Input ring rejected the test block\n";
         return EXIT_FAILURE;
     }
-  const std::size_t expected = worker.latencyFrames() + input.size();
+  const std::size_t expected = prefill + input.size();
   std::vector<float> output(expected);
   std::size_t received = 0;
   const auto outputDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
@@ -83,12 +89,31 @@ int main(const int argc, char** argv)
         sumSquares += static_cast<double>(output[i]) * output[i];
     const double rms = std::sqrt(sumSquares / static_cast<double>(frames));
 
+    std::size_t measuredImpulse = 0;
+    double peak = 0.0;
+    for (std::size_t i = 0; i + 1 < received; ++i) {
+        const double value = std::abs(static_cast<double>(output[i]));
+        if (value > peak * 1.5 && value > 0.3) {
+            peak = value;
+            measuredImpulse = i;
+        }
+    }
+    const long deviation = static_cast<long>(measuredImpulse) - static_cast<long>(impulseIndex + reportedLatency);
+    const long tolerance = static_cast<long>(frames) / 2;
+
     std::cout << "READY frames=" << frames
-              << " latency=" << worker.latencyFrames()
+              << " prefill=" << prefill
+              << " reported_latency=" << reportedLatency
+              << " measured_deviation=" << deviation
               << " infer_ms=" << worker.inferMs()
               << " output_rms=" << rms
-              << " drops=" << worker.droppedBlocks()
+              << " drops=" << worker.droppedFrames()
               << " blocks=" << blockCount
               << " status=\"" << worker.statusText() << "\"\n";
+    if (std::abs(deviation) > tolerance) {
+        std::cerr << "End to end delay differs from the reported latency by " << deviation
+                  << " frames (tolerance " << tolerance << ")\n";
+        return EXIT_FAILURE;
+    }
     return rms > 0.0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

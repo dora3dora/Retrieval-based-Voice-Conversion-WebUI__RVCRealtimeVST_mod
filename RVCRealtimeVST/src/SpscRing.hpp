@@ -81,6 +81,21 @@ public:
         return count;
     }
 
+    /** Drop samples without copying them. Consumer side only (moves the read index),
+        therefore safe to call from the ring's consumer thread while the producer keeps pushing. */
+    std::size_t discard(std::size_t count) noexcept
+    {
+        const auto read = read_.load(std::memory_order_relaxed);
+        const auto write = write_.load(std::memory_order_acquire);
+        count = std::min(count, write - read);
+        if (count == 0)
+            return 0;
+        read_.store(read + count, std::memory_order_release);
+        return count;
+    }
+
+    /** Reset both indices. Only valid when neither the producer nor the consumer is accessing the
+        ring; see WorkerClient::waitForAudioIdle() for the gating used before calling this. */
     void resetUnsafe() noexcept
     {
         read_.store(0, std::memory_order_relaxed);

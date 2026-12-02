@@ -20,9 +20,14 @@ cmake -S $Root -B $Build -G "Visual Studio 17 2022" -A x64 -DRVC_BUILD_SMOKE_TES
 if ($LASTEXITCODE -ne 0) {
     throw "CMake configuration failed with exit code $LASTEXITCODE"
 }
-cmake --build $Build --config Release --target rvc-vst2-smoke rvc-worker-smoke --parallel
+cmake --build $Build --config Release --target rvc-vst2-smoke rvc-worker-smoke rvc-latency-check --parallel
 if ($LASTEXITCODE -ne 0) {
     throw "Smoke-test build failed with exit code $LASTEXITCODE"
+}
+
+& (Join-Path $Build "Release\rvc-latency-check.exe")
+if ($LASTEXITCODE -ne 0) {
+    throw "Latency / render pacing / folder scan test failed with exit code $LASTEXITCODE"
 }
 
 & (Join-Path $Build "Release\rvc-vst2-smoke.exe") (Join-Path $Dist "RVC Realtime.dll")

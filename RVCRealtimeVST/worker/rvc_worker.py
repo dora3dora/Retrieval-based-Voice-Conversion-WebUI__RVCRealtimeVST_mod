@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import json
+import math
 import mmap
 import os
 import struct
@@ -37,6 +38,14 @@ WAIT_TIMEOUT = 258
 
 def write_value(shared: mmap.mmap, offset: int, fmt: str, value) -> None:
     struct.pack_into("<" + fmt, shared, offset, value)
+
+
+def quantize_frames(ms: float, sample_rate: int, zc: int) -> int:
+    """Frames for a duration, rounded like C++ std::round (half away from zero) and snapped to the
+    10 ms unit. The plugin derives the same numbers, and a mismatch would break block sizing."""
+    value = ms / 1000.0 * sample_rate / zc
+    rounded = math.floor(value + 0.5) if value >= 0.0 else math.ceil(value - 0.5)
+    return int(rounded) * zc
 
 
 def read_value(shared: mmap.mmap, offset: int, fmt: str):
@@ -112,15 +121,18 @@ class RVCStreamEngine:
         self.crossfade_ms = float(cfg["crossfade_ms"])
         self.extra_ms = float(cfg["extra_ms"])
         self.zc = max(1, self.sample_rate // 100)
-        self.block_frame = int(round(self.block_ms / 1000 * self.sample_rate / self.zc) * self.zc)
+        self.block_frame = max(self.zc, quantize_frames(self.block_ms, self.sample_rate, self.zc))
         self.block_frame_16k = 160 * self.block_frame // self.zc
-        self.crossfade_frame = int(round(self.crossfade_ms / 1000 * self.sample_rate / self.zc) * self.zc)
+        self.crossfade_frame = max(self.zc, quantize_frames(self.crossfade_ms, self.sample_rate, self.zc))
         # Match the source realtime GUI: SOLA overlap is capped at 40 ms and
         # remains independent of the audio callback block length.
         self.sola_buffer_frame = min(self.crossfade_frame, 4 * self.zc)
         self.effective_crossfade_ms = 1000.0 * self.sola_buffer_frame / self.sample_rate
         self.sola_search_frame = self.zc
-        self.extra_frame = int(round(self.extra_ms / 1000 * self.sample_rate / self.zc) * self.zc)
+        self.extra_frame = max(self.zc, quantize_frames(self.extra_ms, self.sample_rate, self.zc))
+        # Algorithmic delay this chain adds on top of the host side buffering: the returned block is
+        # the oldest part of the window, so the newest sola_buffer + search frames are held back.
+        self.chain_delay_frames = self.sola_buffer_frame + self.sola_search_frame
 
         self.config = Config()
         self.rvc = rtrvc.RVC(
@@ -133,7 +145,17 @@ class RVCStreamEngine:
             None,
         )
 
-        total_frames = self.extra_frame + self.crossfade_frame + self.sola_search_frame + self.block_frame
+        total_frames = self.extra_frame + self.sola_buffer_frame + self.sola_search_frame + self.block_frame
+        # The synthesis consumes exactly skip_head + return_length frames, but the F0 extractors need
+        # a wider input window (rtrvc.RVC.infer takes input_wav_res[-f0_extractor_frame:]). Grow the
+        # context so the smallest legal request still has enough samples, instead of crashing later.
+        rmvpe_window_16k = 5120 * ((self.block_frame_16k + 800 - 1) // 5120 + 1) - 160
+        required_frames = -(-(rmvpe_window_16k * self.zc) // 160)
+        if total_frames < required_frames:
+            grow = required_frames - total_frames
+            grow = ((grow + self.zc - 1) // self.zc) * self.zc
+            self.extra_frame += grow
+            total_frames += grow
         self.input_wav = torch.zeros(total_frames, device=self.config.device, dtype=torch.float32)
         self.input_wav_res = torch.zeros(160 * total_frames // self.zc, device=self.config.device, dtype=torch.float32)
         self.rms_buffer = np.zeros(4 * self.zc, dtype="float32")
@@ -271,7 +293,8 @@ def run(args: argparse.Namespace) -> int:
         engine = RVCStreamEngine(cfg)
         write_status(shared, STATUS_LOADING, "Prewarming CUDA and F0")
         engine.prewarm()
-        write_status(shared, STATUS_READY, f"Ready (actual CF {engine.effective_crossfade_ms:.0f} ms)")
+        write_status(shared, STATUS_READY, f"Ready (SOLA {engine.effective_crossfade_ms:.0f} ms, chain "
+                                          f"+{1000.0 * engine.chain_delay_frames / engine.sample_rate:.0f} ms)")
 
         import numpy as np
 

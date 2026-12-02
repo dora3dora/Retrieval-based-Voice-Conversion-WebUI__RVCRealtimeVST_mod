@@ -27,6 +27,8 @@ iplug_add_plugin(${PROJECT_NAME}
         src/WorkerClient.cpp
         src/WorkerClient.hpp
         src/SpscRing.hpp
+        src/RenderPacing.hpp
+        src/FileScan.hpp
         src/RvcParameters.hpp
         config.h
         resources/resource.h
@@ -80,6 +82,26 @@ if(RVC_BUILD_SMOKE_TEST)
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${CMAKE_CURRENT_SOURCE_DIR}/worker/rvc_worker.py"
             "$<TARGET_FILE_DIR:rvc-worker-smoke>/RVCRealtime.resources/worker/rvc_worker.py")
+
+    add_executable(rvc-latency-check
+        tools/latency_check.cpp
+        src/WorkerClient.cpp
+        src/WorkerClient.hpp
+        src/SpscRing.hpp
+        src/RenderPacing.hpp
+        src/FileScan.hpp
+        src/RvcParameters.hpp
+        config.h)
+    target_include_directories(rvc-latency-check PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_definitions(rvc-latency-check PRIVATE
+        UNICODE
+        _UNICODE
+        NOMINMAX)
+    if(MSVC)
+        target_compile_options(rvc-latency-check PRIVATE /W4 /permissive- /utf-8)
+    endif()
 
     add_executable(rvc-vst2-smoke tools/vst2_smoke.cpp)
     target_include_directories(rvc-vst2-smoke PRIVATE
