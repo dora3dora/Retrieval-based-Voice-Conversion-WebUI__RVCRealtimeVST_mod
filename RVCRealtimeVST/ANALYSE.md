@@ -898,3 +898,44 @@ dry で書き出された頭部分是々できないため、そのまま結果�
 - 索引は「直下 → 無ければサブフォルダ 3 層まで」。全く別のツリーの索引は指定できない
 - GUI 実表示はこの環境で確認できない（白塗り解消・value 位置は iPlug2 の描画コード解析に基づく）
 
+
+
+---
+
+## 15. 第 7 ラウンド：READY で再生すると冒頭 3〜5 秒が変換されない／dry fallback が頻発
+
+### 15.1 症状と原因（いずれも第 6 ラウンドの Formant 対策が引き起こしていた）
+
+| # | 症状 | 原因 |
+|---|---|---|
+| 1 | READY の状態で再生すると最初の 3〜5 秒が dry（未変換）で鳴り、その後に wet が入る | 再生開始時にホストが `OnReset()` を呼び、そこから `SyncParametersToWorker()` が全パラメータを**再生**する。`OnParamChange(kF0Method)` は常に `restartExpected = true` のため、ここで wet フェード（`kWetFadeMs = 3000 ms`）が毎再生時に装填されていた。実際に chain は再起動しないので `reprimeEpoch` は動かず、`targetBlend = 0` が 3 s 続き、blend の上り（2048 フレーム）と prefill 待ちが加算されて 3〜5 s になる（ENGINE を入れた直後も同じ） |
+| 2a | 書き出し・再生を問わず `dry fallback xN` が増える | worker の `prewarm()` が formant / F0 method 初適用で `restart_chain()` を 2 回実行するが、bridge は `workerReprimeSeen_ = 0` で起動するため**最初の実ブロックで偽の chain 再起動**を判定 → `flushStream()` がリングを捨てて prefill を積み直す（＝先頭ぶんが飛ぶ） |
+| 2b | 同上 | 入力バックログ見張りの閾値が `prefill + block/2` で、正常運用（worker ブロックぶん＋ホストブロックぶんの残り）でも発動し得た。発動のたびに flush → wet の穴 |
+| 2c | 同上 | `popOutputWait()` は `isReady()` が一瞬 false になる flush の窓で 0 サンプルを返して打ち切っていた。flush 1 回 = dry パッチ 1 回として計上されていた |
+| 2d | 再生中に `RENDER MODE` 表示＋dry 増加 | fast gap 判定が絶対値 1 ms・2 回連続で、device buffer 再同期などの瞬間バーストでラッチ。しかもプラグイン自身の待機を wall clock から差し引くため、live で blocking 待機に入ると hostMs≈0 となりラッチが解けない（枯れ→待機→ラッチ継続の悪循環） |
+| 2e | 一瞬枯れると wet の回復が遅い | pop が枯れるたびに `mWetFramesSeen = 0` としていたため、回復に prefill ぶん（既定 140 ms〜）の wet 消失が加算される |
+
+### 15.2 修正内容
+
+| ファイル | 変更 |
+|---|---|
+| `src/RVCRealtime.cpp` | フェード装填は「ユーザーが実際に動かした && エンジン ON && worker READY」のときだけ（`mSyncingParameters` の再生を除外）。`OnReset()` で `mWetFadeFrames` と epoch を確実にクリア。pop が枯れても `mWetFramesSeen` を戻さない（epoch が動いた時だけ再プライミング）。dry fallback の計上は `mRenderMode` かつ `wetRead != nFrames` のときだけ。`DetectOfflineRender(nFrames, hostOffline)` は render が確立するまで自前待機を差し引かない。パイプライン flush 待機は render のときだけ（live では待たない）。render（推定を含む）ではモデルロードを待つ（推定は 60 s 上限）。推定 render の push/pop を 20 s → 10 s。ホストブロック数を `ResizeBuffers()` 経由で bridge へ伝える |
+| `src/RenderPacing.hpp` | fast gap を絶対値ではなくブロック周期の 25 %（上限 3 ms）で判定。suspect = 3 回連続、latch = 6 回連続。wall clock 周期に戻れば 2 回で解除し、あわせて streak と窓をクリア。ratio 規則は「1.5 倍」に加えて窓内の超過が 8 ブロック以上であることを要求（device resync のバーストでラッチしなくなる） |
+| `src/WorkerClient.hpp/.cpp` | `setHostBlockFrames()` を追加し（`ResizeBuffers()` と live の `ProcessBlock()` が報告）、見張り閾値を `inputBacklogLimitFrames() = prefill + max(block/2, max(hostBlock, 4096))` に拡大（単体テスト可能）。`popOutputWait()` は flush 窓を 300 ms スライスで待ち、エンジン off のときだけ諦める。READY 遷移時に worker の chain カウンタを吸収し、新規 launch 後にだけ 1 回明示的に再プライミングを通知 |
+| `worker/rvc_worker.py` | `prewarm()` 末尾で `reprime_epoch = 0`（warmup の再起動は状態をクリア済みなので bridge が知る必要がない）。READY 報告時に `REPRIME_OFFSET` を公開 |
+| `tools/latency_check.cpp` | `checkRenderPacing()` を 5 ケースに拡張（実時間のバーストはラッチしない／解除する／書き出しは数 callback でラッチ）。`checkBacklogWatchdog()` を追加 |
+
+### 15.3 検証結果（この環境）
+
+- `cmake --build build --config Release --target RVCRealtime-vst2 RVCRealtime-vst3 rvc-latency-check rvc-worker-smoke rvc-vst2-smoke` → エラーなし（従来からの C4324 のみ）
+- `build\Release\rvc-latency-check.exe` → `latency accounting OK` / `render pacing detection OK` / **`input backlog watchdog OK`** / `model/index folder scan OK`
+- `build\Release\rvc-vst2-smoke.exe build\out\RVCRealtime.dll` → `VST2 OK inputs=2 outputs=2 params=13 dry_max_error=0 latency=0`
+- `python -m py_compile worker/rvc_worker.py` / `scripts/test-params.py` / `scripts/test-gate.py` → OK
+
+### 15.4 実機での確認事項
+
+1. READY にしてから再生 → **頭から変換音**が出る（先頭 `chain` ぶん＝既定 190 ms は DAW の遅延補正がプリロールで吸収）。UI は `LIVE MODE` を示し `dry fallback` は表示されない
+2. 書き出し → `RENDER MODE`（ホストがオフラインを明示しない環境では推定）、`dry fallback x0`、`queue in` は prefill 程度
+3. Formant / Index / F0 METHOD を実際に動かしたときだけ wet が一瞬フェードアウトし、chain 再起動後に戻る（従来どおり）
+4. GPU が Block に追いつかない場合（`inference slower than block`）は従来どおり **Block を上げるか Context を下げる**。見張り発動は抑制されたが、追いつかないこと自体は解消しない
+

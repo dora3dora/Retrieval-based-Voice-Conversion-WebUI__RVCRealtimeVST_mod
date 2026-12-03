@@ -3,6 +3,7 @@
 #include "RvcParameters.hpp"
 #include "SpscRing.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -14,6 +15,18 @@
 
 namespace rvc {
 
+/** How many frames the input ring is allowed to hold before the bridge trims the backlog (see
+    WorkerClient::threadMain). A healthy live pipeline holds at most one worker block plus whatever a
+    single host callback can add on top of it; trimming below that would flush the pipeline over and
+    over, and every flush is a hole of silence in the converted branch (a counted dry fallback in a
+    render). The render side never queues more than the output prefill, so it cannot trip this. */
+inline std::size_t inputBacklogLimitFrames(const std::size_t prefillFrames, const std::size_t blockFrames,
+                                           const std::size_t hostBlockFrames)
+{
+    const std::size_t hostBlock = std::max<std::size_t>(hostBlockFrames, 4096u);
+    return prefillFrames + std::max(blockFrames / 2, hostBlock);
+}
+
 class WorkerClient {
 public:
     WorkerClient();
@@ -24,6 +37,9 @@ public:
 
     void setEnabled(bool enabled) noexcept;
     void setSampleRate(double sampleRate) noexcept;
+    /** Block size the host's audio callback uses (frames). Only used to size the input backlog
+        watchdog: one callback may legitimately leave that many frames in the ring. */
+    void setHostBlockFrames(uint32_t frames) noexcept;
     void setParameter(ParameterId id, float value) noexcept;
     void setPath(StateId id, const char* value);
 
@@ -49,6 +65,9 @@ public:
 
     bool isReady() const noexcept { return ready_.load(std::memory_order_acquire); }
     int status() const noexcept { return status_.load(std::memory_order_acquire); }
+    /** Increments whenever the worker restarted its synthesis chain (Formant, Index, a block answered
+        with a pass through). The plug-in uses it to start its wet branch over again. */
+    uint32_t reprimeEpoch() const noexcept { return reprimeEpoch_.load(std::memory_order_acquire); }
     float inferMs() const noexcept { return inferMs_.load(std::memory_order_relaxed); }
     float droppedBlocks() const noexcept { return static_cast<float>(droppedBlocks_.load(std::memory_order_relaxed)); }
     float droppedFrames() const noexcept { return static_cast<float>(droppedFrames_.load(std::memory_order_relaxed)); }
@@ -117,11 +136,16 @@ private:
     std::atomic<uint32_t> droppedBlocks_ {0};
     std::atomic<uint32_t> droppedFrames_ {0};
     std::atomic<uint32_t> rtOverrun_ {0};
+    /** re-prime notifications for the plug-in, and the last worker epoch already handled */
+    std::atomic<uint32_t> reprimeEpoch_ {0};
+    uint32_t workerReprimeSeen_ = 0;
     std::atomic<uint32_t> blockFrames_ {6240};
     std::atomic<uint32_t> prefillFrames_ {6720};
     std::atomic<uint32_t> latencyFrames_ {9120};
     std::atomic<double> sampleRate_ {48000.0};
     std::atomic<uint64_t> configVersion_ {1};
+    /** host audio callback block size in frames, 0 = unknown (watchdog then uses its own floor) */
+    std::atomic<uint32_t> hostBlockFrames_ {0};
     /** depth counter of the plugin audio callback, gates non realtime safe ring access */
     std::atomic<int> mAudioDepth_ {0};
 

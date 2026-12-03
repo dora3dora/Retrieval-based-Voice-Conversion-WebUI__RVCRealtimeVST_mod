@@ -56,6 +56,11 @@ int main(const int argc, char** argv)
     const std::size_t frames = worker.blockFrames();
     const std::size_t prefill = worker.prefillFrames();
     const std::size_t reportedLatency = worker.latencyFrames();
+
+    // Raise Gate above its minimum: gating changes the number of samples the worker feeds into the
+    // fixed size CUDA graphs, and that used to abort the inference and kill the worker in the middle
+    // of a take. Every block of this run is therefore gated.
+    worker.setParameter(rvc::kParamThreshold, -40.0f);
   std::vector<float> input(frames * blockCount);
   for (std::size_t i = 0; i < input.size(); ++i)
       input[i] = static_cast<float>(0.1 * std::sin(2.0 * pi * frequency * static_cast<double>(i) / sampleRate));
@@ -110,6 +115,10 @@ int main(const int argc, char** argv)
               << " drops=" << worker.droppedFrames()
               << " blocks=" << blockCount
               << " status=\"" << worker.statusText() << "\"\n";
+    if (worker.status() == rvc::kStatusError) {
+        std::cerr << "worker failed while Gate was raised: " << worker.statusText() << '\n';
+        return EXIT_FAILURE;
+    }
     if (std::abs(deviation) > tolerance) {
         std::cerr << "End to end delay differs from the reported latency by " << deviation
                   << " frames (tolerance " << tolerance << ")\n";

@@ -23,12 +23,39 @@ INPUT_OFFSET = HEADER_BYTES
 OUTPUT_OFFSET = HEADER_BYTES + MAX_FRAMES * 4
 STATUS_TEXT_OFFSET = 128
 STATUS_TEXT_BYTES = 512
+# Written by the worker next to the measured inference time. It counts how often the worker restarted
+# its synthesis chain (Formant or Index switched: the CUDA graph, the resampling kernel and the crossfade
+# history all change with them). The bridge re-primes the rings when this number moves, because the
+# audio that comes out afterwards no longer belongs to the same timeline as the audio before it.
+REPRIME_OFFSET = 68
 
 STATUS_STARTING = 1
 STATUS_LOADING = 2
 STATUS_READY = 3
 STATUS_ERROR = -1
 STATUS_STOP = -2
+
+# Number of consecutive blocks that may fail before the worker gives up. A single bad block is
+# answered with a pass through instead of taking the engine down: the plug-in would otherwise
+# restart the model load again and again while the host is playing.
+MAX_CONSECUTIVE_BLOCK_ERRORS = 8
+
+# Formant is not a free parameter at runtime: RVC derives return_length2 = ceil(return_length *
+# 2**(formant/12)) from it, and that number is part of the CUDA graph name *and* of the shape of the
+# tensors captured into it. Every distinct value therefore needs a fresh graph capture (three warmup
+# runs plus the capture, typically a second or more), and the graph cache only holds a handful of
+# entries. A slider with a 0.01 semitone step used to trigger capture after capture: the audio
+# freezes, the pipeline runs dry, and the recovery is heard as loud glitches. The same holds for the
+# resampling kernel RVC builds per upsampling rate, and for the faiss index load that happens when
+# Index moves away from zero. Such parameters are quantized and applied only after they settled.
+FORMANT_STEP_SEMITONES = 0.5
+FORMANT_SETTLE_S = 0.5
+FORMANT_GAP_S = 2.0
+INDEX_SETTLE_S = 0.5
+INDEX_GAP_S = 1.5
+# How many CUDA graphs the RVC tooling keeps alive. Two of them are the input and output resampler;
+# the rest are formant variants. setdefault keeps a user provided value.
+CUDA_GRAPH_CACHE_ENTRIES = "12"
 
 SYNCHRONIZE = 0x00100000
 EVENT_MODIFY_STATE = 0x0002
@@ -50,6 +77,65 @@ def quantize_frames(ms: float, sample_rate: int, zc: int) -> int:
 
 def read_value(shared: mmap.mmap, offset: int, fmt: str):
     return struct.unpack_from("<" + fmt, shared, offset)[0]
+
+
+def finite_or(value, fallback: float) -> float:
+    """Shared memory carries whatever the host automated. A NaN or inf would poison the RVC pitch /
+    formant caches and later fail inside a CUDA kernel, so every parameter is sanitised here."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return fallback
+    return number if math.isfinite(number) else fallback
+
+
+def clamp(value: float, low: float, high: float) -> float:
+    return low if value < low else (high if value > high else value)
+
+
+def quantize(value: float, step: float) -> float:
+    """Rounds to a multiple of step, half away from zero (same rule as the frame quantization)."""
+    if step <= 0.0:
+        return value
+    scaled = value / step
+    rounded = math.floor(scaled + 0.5) if scaled >= 0.0 else math.ceil(scaled - 0.5)
+    return float(rounded) * step
+
+
+class DeferredParameter:
+    """Keeps an expensive parameter at its last applied value while the control is still moving.
+
+    The value handed to RVC only changes once the request has been stable for settle_s, and never
+    more often than once per gap_s. That turns a slider sweep into a single switch (one CUDA graph
+    capture, one resampler, one faiss load) instead of one per controller message, which is what made
+    Formant freeze the audio and tear holes into it."""
+
+    def __init__(self, value: float, settle_s: float, gap_s: float):
+        self.applied = value
+        self.pending = value
+        self.pending_since = 0.0
+        self.last_change = 0.0
+        self.settle_s = settle_s
+        self.gap_s = gap_s
+
+    def resolve(self, requested: float, now: float) -> float:
+        if requested == self.applied:
+            self.pending = requested
+            self.pending_since = 0.0
+            return requested
+        if requested != self.pending:
+            self.pending = requested
+            self.pending_since = now
+            return self.applied
+        if now - self.pending_since < self.settle_s or now - self.last_change < self.gap_s:
+            return self.applied
+        return requested
+
+    def commit(self, value: float, now: float) -> None:
+        self.applied = value
+        self.pending = value
+        self.pending_since = 0.0
+        self.last_change = now
 
 
 def write_status(shared: mmap.mmap, state: int, message: str) -> None:
@@ -98,6 +184,9 @@ class RVCStreamEngine:
         sys.path.insert(0, str(self.root))
         os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
         os.environ.setdefault("OMP_NUM_THREADS", "4")
+        # More graphs stay cached so switching Formant back to an earlier value does not capture
+        # again; the RVC default of 8 entries also holds the two resampler graphs.
+        os.environ.setdefault("RVC_CUDA_GRAPH_MAX_CACHE", CUDA_GRAPH_CACHE_ENTRIES)
 
         import librosa
         import numpy as np
@@ -174,6 +263,73 @@ class RVCStreamEngine:
         self.last_pitch = None
         self.last_formant = None
         self.last_index_rate = None
+        self.last_f0_method = None
+        # Counts the chain restarts the plug-in has to know about (see REPRIME_OFFSET).
+        self.reprime_epoch = 0
+        # Parameters whose application is expensive (see DeferredParameter).
+        self.formant_param = DeferredParameter(0.0, FORMANT_SETTLE_S, FORMANT_GAP_S)
+        self.index_param = DeferredParameter(0.0, INDEX_SETTLE_S, INDEX_GAP_S)
+
+    def restart_chain(self) -> None:
+        """Forget every piece of state the chain carries from one block into the next.
+
+        Formant decides the synthesis length (return_length2, the CUDA graph variant, the resampling
+        kernel), so the tail of the previous block was made with a different stretch than the block that
+        follows it. Crossfading those two is exactly the click and the loud noise that used to appear
+        when Formant moved. Index has the same problem in a milder form: loading the faiss index makes
+        one block enormously slow, the input backlog watchdog throws the difference away and the
+        remaining audio no longer lines up with the dry signal of the plug-in.
+
+        The epoch is what tells the bridge about it; the bridge then clears both rings, re-primes the
+        output with the chain delay of zeros and the plug-in keeps mixing its phase correct dry signal
+        until real converted audio arrives again."""
+        self.input_wav.zero_()
+        self.input_wav_res.zero_()
+        self.rms_buffer.fill(0.0)
+        self.sola_buffer.zero_()
+        if hasattr(self.rvc, "cache_pitch"):
+            self.rvc.cache_pitch.zero_()
+        if hasattr(self.rvc, "cache_pitchf"):
+            self.rvc.cache_pitchf.zero_()
+        self.reprime_epoch += 1
+
+    def gate(self, indata, threshold: float):
+        """Noise gate identical to the RVC realtime GUI (same framing, same dB decision) but always
+        returning exactly as many samples as were handed in.
+
+        The GUI appends its RMS history to the block, gates frame by frame and keeps the whole
+        result, which makes the block 2 * zc samples longer than the incoming one. A sound card
+        callback can live with that; this worker cannot: the plug-in feeds fixed size blocks and the
+        CUDA graphs are captured for one fixed length, so the longer block used to abort the
+        inference with a tensor shape error. That killed the worker in the middle of a take, the
+        bridge restarted the model load over and over and hosts force quit the plug-in.
+        The extra samples are the tail of the previous block, which self.input_wav already holds,
+        so trimming them to the incoming length loses nothing.
+        """
+        np = self.np
+        zc = self.zc
+        block = int(indata.shape[0])
+        if zc <= 0 or block < zc or threshold is None or not math.isfinite(threshold) or threshold <= -60.0:
+            return indata
+
+        gated = np.append(self.rms_buffer, indata)
+        rms = self.librosa.feature.rms(y=gated, frame_length=4 * zc, hop_length=zc)[:, 2:]
+        self.rms_buffer[:] = gated[-4 * zc :]
+        gated = gated[2 * zc - zc // 2 :]
+        below = self.librosa.amplitude_to_db(rms, ref=1.0)[0] < threshold
+        for i, mute in enumerate(below):
+            if mute:
+                gated[i * zc : (i + 1) * zc] = 0
+        gated = gated[zc // 2 :]
+        if gated.shape[0] != block:
+            # The gate is length preserving by construction (4 * zc of history in, 2 * zc of it
+            # trimmed again). Anything else is fitted to the incoming length here instead of being
+            # handed to the fixed size tensors below, which would raise and end the worker.
+            aligned = np.zeros(block, dtype=np.float32)
+            taken = min(block, int(gated.shape[0]))
+            aligned[block - taken :] = gated[int(gated.shape[0]) - taken :]
+            gated = aligned
+        return gated
 
     def prewarm(self) -> None:
         phase = self.torch.arange(self.block_frame, device=self.config.device, dtype=self.torch.float32)
@@ -190,6 +346,12 @@ class RVCStreamEngine:
             self.rvc.cache_pitch.zero_()
         if hasattr(self.rvc, "cache_pitchf"):
             self.rvc.cache_pitchf.zero_()
+        # The warmup runs restart the chain internally (formant and pitch extractor applied for the
+        # first time, CUDA graphs captured), and the lines above leave it as clean as restart_chain()
+        # would. The bridge must not see those restarts: it would throw the audio the host already
+        # handed over away for another prefill at the start of every session - a hole at the head of a
+        # take, and a counted dry fallback in a render.
+        self.reprime_epoch = 0
 
     def process(self, audio, pitch: float, formant: float, index_rate: float,
                 rms_mix: float, threshold: float, f0_method: int):
@@ -199,27 +361,50 @@ class RVCStreamEngine:
         if len(audio) != self.block_frame:
             raise ValueError(f"block mismatch: worker={self.block_frame}, request={len(audio)}")
 
+        # The values come straight from shared memory: keep them inside the range the RVC chain and
+        # the parameter controls use, so a stray automation cannot take the worker down.
+        pitch = clamp(finite_or(pitch, 0.0), -60.0, 60.0)
+        formant = clamp(finite_or(formant, 0.0), -24.0, 24.0)
+        index_rate = clamp(finite_or(index_rate, 0.0), 0.0, 1.0)
+        rms_mix = clamp(finite_or(rms_mix, 1.0), 0.0, 1.0)
+        threshold = clamp(finite_or(threshold, -60.0), -120.0, 0.0)
+
+        # Formant and Index decide the synthesis shape (CUDA graph, resampling kernel) or load the
+        # faiss index; both are far too slow for one controller message. Quantize and wait until the
+        # control settled, then apply once.
+        now = time.perf_counter()
+        requested_formant = quantize(formant, FORMANT_STEP_SEMITONES)
+        applied_formant = self.formant_param.resolve(requested_formant, now)
+        applied_index_rate = self.index_param.resolve(index_rate, now)
+
+        method = ("rmvpe", "fcpe", "pm")[max(0, min(2, int(f0_method)))]
         if self.last_pitch != pitch:
             self.rvc.change_key(pitch)
             self.last_pitch = pitch
-        if self.last_formant != formant:
-            self.rvc.change_formant(formant)
-            self.last_formant = formant
-        if self.last_index_rate != index_rate:
-            self.rvc.change_index_rate(index_rate)
-            self.last_index_rate = index_rate
+        if self.last_formant != applied_formant:
+            self.rvc.change_formant(applied_formant)
+            self.last_formant = applied_formant
+            self.formant_param.commit(applied_formant, now)
+            # Formant changes the length the synthesizer produces, so the crossfade history the previous
+            # block left behind belongs to another stretch of the same audio. Mixing the two is the noise
+            # that used to follow every Formant move: start the chain over instead.
+            self.restart_chain()
+        if self.last_index_rate != applied_index_rate:
+            previous_index_rate = self.last_index_rate
+            self.rvc.change_index_rate(applied_index_rate)
+            self.last_index_rate = applied_index_rate
+            self.index_param.commit(applied_index_rate, now)
+            # Only crossing zero costs anything: that is when RVC loads the faiss index, which blocks
+            # for a long time. A plain level change just blends features and stays in one timeline.
+            if previous_index_rate is None or (previous_index_rate > 0.0) != (applied_index_rate > 0.0):
+                self.restart_chain()
+        if self.last_f0_method != method:
+            # Another pitch extractor fills the pitch caches differently, and from short blocks on the
+            # used window is not refreshed completely: old and new pitch would be crossfaded together.
+            self.last_f0_method = method
+            self.restart_chain()
 
-        indata = np.asarray(audio, dtype=np.float32).copy()
-        if threshold > -60.0:
-            gated = np.append(self.rms_buffer, indata)
-            rms = self.librosa.feature.rms(y=gated, frame_length=4 * self.zc, hop_length=self.zc)[:, 2:]
-            self.rms_buffer[:] = gated[-4 * self.zc :]
-            gated = gated[2 * self.zc - self.zc // 2 :]
-            below = self.librosa.amplitude_to_db(rms, ref=1.0)[0] < threshold
-            for i, mute in enumerate(below):
-                if mute:
-                    gated[i * self.zc : (i + 1) * self.zc] = 0
-            indata = gated[self.zc // 2 :]
+        indata = self.gate(np.asarray(audio, dtype=np.float32).copy(), threshold)
 
         self.input_wav[:-self.block_frame] = self.input_wav[self.block_frame:].clone()
         self.input_wav[-self.block_frame:] = torch.from_numpy(indata).to(self.config.device)
@@ -233,7 +418,6 @@ class RVCStreamEngine:
         )[160:]
         self.input_wav_res[-self.block_frame_16k:] = resampled[-self.block_frame_16k:]
 
-        method = ("rmvpe", "fcpe", "pm")[max(0, min(2, int(f0_method)))]
         infer_wav = self.rvc.infer(
             self.input_wav_res,
             self.block_frame_16k,
@@ -293,6 +477,9 @@ def run(args: argparse.Namespace) -> int:
         engine = RVCStreamEngine(cfg)
         write_status(shared, STATUS_LOADING, "Prewarming CUDA and F0")
         engine.prewarm()
+        # Publish the chain counter the bridge has to start from: it adopts this value when the
+        # pipeline turns ready, so the warmup restarts above do not look like a restart to it.
+        write_value(shared, REPRIME_OFFSET, "I", engine.reprime_epoch)
         write_status(shared, STATUS_READY, f"Ready (SOLA {engine.effective_crossfade_ms:.0f} ms, chain "
                                           f"+{1000.0 * engine.chain_delay_frames / engine.sample_rate:.0f} ms)")
 
@@ -301,6 +488,7 @@ def run(args: argparse.Namespace) -> int:
         input_view = np.ndarray((MAX_FRAMES,), dtype=np.float32, buffer=shared, offset=INPUT_OFFSET)
         output_view = np.ndarray((MAX_FRAMES,), dtype=np.float32, buffer=shared, offset=OUTPUT_OFFSET)
         last_sequence = 0
+        block_errors = 0
         while True:
             result = request_event.wait(1000)
             if result == WAIT_TIMEOUT:
@@ -316,17 +504,39 @@ def run(args: argparse.Namespace) -> int:
             if frames <= 0 or frames > MAX_FRAMES:
                 raise ValueError(f"invalid frame count: {frames}")
             started = time.perf_counter()
-            processed = engine.process(
-                input_view[:frames],
-                read_value(shared, 32, "f"),
-                read_value(shared, 36, "f"),
-                read_value(shared, 40, "f"),
-                read_value(shared, 44, "f"),
-                read_value(shared, 48, "f"),
-                read_value(shared, 64, "I"),
-            )
+            request = input_view[:frames]
+            try:
+                processed = engine.process(
+                    request,
+                    read_value(shared, 32, "f"),
+                    read_value(shared, 36, "f"),
+                    read_value(shared, 40, "f"),
+                    read_value(shared, 44, "f"),
+                    read_value(shared, 48, "f"),
+                    read_value(shared, 64, "I"),
+                )
+            except Exception:
+                # One bad block must never take the engine down: the plug-in keeps streaming, this
+                # block is answered with its own input, and the reason is logged once. Only a run of
+                # failures gives up, and then it is reported as a normal worker error instead of
+                # leaving the bridge to restart the whole model load mid-take.
+                block_errors += 1
+                if block_errors == 1:
+                    try:
+                        Path(args.config + ".block-error.log").write_text(traceback.format_exc(), encoding="utf-8")
+                    except Exception:
+                        pass
+                if block_errors >= MAX_CONSECUTIVE_BLOCK_ERRORS:
+                    raise
+                # The pass through below is not chain output: it must not be crossfaded into what the
+                # chain produced before, so the chain starts again and the bridge re-primes.
+                engine.restart_chain()
+                processed = request
+            else:
+                block_errors = 0
             output_view[:frames] = processed
             write_value(shared, 56, "f", (time.perf_counter() - started) * 1000.0)
+            write_value(shared, REPRIME_OFFSET, "I", engine.reprime_epoch)
             write_value(shared, 16, "I", sequence)
             write_value(shared, 8, "i", STATUS_READY)
             last_sequence = sequence

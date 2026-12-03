@@ -17,9 +17,10 @@
 #define SHARED_RESOURCES_SUBPATH "RVCRealtime"
 
 #define PLUG_CHANNEL_IO "1-1 1-2 2-2"
-// Initial hint only; OnReset() recomputes the real value as
-// prefill + SOLA overlap + SOLA search (48 kHz, Block 130 ms, Crossfade <= 40 ms -> 9120 frames).
-#define PLUG_LATENCY 9120
+// With ENGINE off (the state a fresh instance starts in) the plug-in passes audio through and reports
+// no latency at all. OnReset()/OnIdle recompute the real value as prefill + SOLA overlap + search
+// (48 kHz, Block 130 ms, Crossfade <= 40 ms -> 9120 frames) as soon as ENGINE is switched on.
+#define PLUG_LATENCY 0
 #define PLUG_TYPE 0
 #define PLUG_DOES_MIDI_IN 0
 #define PLUG_DOES_MIDI_OUT 0

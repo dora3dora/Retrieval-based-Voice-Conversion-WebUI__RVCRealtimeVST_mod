@@ -54,8 +54,9 @@ bool checkCase(const double sampleRate, const int blockMs, const int crossfadeMs
 } // namespace
 
 /** The offline detection must not be fooled by the plug-in's own blocking waits, must latch within a
-    couple of callbacks (otherwise the head of an export is printed as dry audio), must not fire in
-    realtime, and must release again when the host goes back to wall clock paced playback. */
+    handful of callbacks (otherwise the head of an export is printed as dry audio), must not fire in
+    realtime - not even on a burst of back to back callbacks - and must release again when the host
+    goes back to wall clock paced playback. */
 bool checkRenderPacing()
 {
     constexpr double sampleRate = 48000.0;
@@ -83,16 +84,51 @@ bool checkRenderPacing()
         }
     }
 
-    // 3. an export must latch almost immediately: two host gaps below a millisecond of host time
+    // 3. a burst of fast callbacks during playback must not latch: a host that re-syncs its device
+    //    buffer delivers a few of them, an export keeps coming. The waits of this plug-in are part of
+    //    the gap while the mode is live, so they are passed uncorrected here.
+    {
+        rvc::RenderPacingDetector hiccup;
+        hiccup.update(-1.0, 0.0, sampleRate, block);
+        for (int i = 0; i < 5; ++i)
+            hiccup.update(0.2, 0.0, sampleRate, block);
+        if (hiccup.offline()) {
+            std::cerr << "a realtime burst latched the render mode\n";
+            return false;
+        }
+        // and one wall clock paced callback later the suspicion has to be gone again
+        for (int i = 0; i < 100; ++i) {
+            if (hiccup.update(30.0 + liveStepMs, 0.0, sampleRate, block)) {
+                std::cerr << "a realtime burst was not released again\n";
+                return false;
+            }
+        }
+        if (hiccup.renderSuspect()) {
+            std::cerr << "suspicion survived the return to realtime pacing\n";
+            return false;
+        }
+    }
+
+    // 4. an export must latch within a few callbacks (the output prefill only lasts that long)
     {
         rvc::RenderPacingDetector render;
         render.update(-1.0, 0.0, sampleRate, block);
-        if (render.update(0.2 + 300.0, 300.0, sampleRate, block) || !render.renderSuspect()) {
-            std::cerr << "one fast host gap must raise the suspicion without latching yet\n";
+        for (int i = 0; i < 3; ++i) {
+            if (render.update(0.2 + 300.0, 300.0, sampleRate, block)) {
+                std::cerr << "three fast host gaps must not latch the render mode yet\n";
+                return false;
+            }
+        }
+        if (!render.renderSuspect()) {
+            std::cerr << "a run of fast host gaps must raise the suspicion\n";
             return false;
         }
-        if (!render.update(0.2 + 300.0, 300.0, sampleRate, block)) {
-            std::cerr << "two fast host gaps must latch the render mode (head of the export stays dry otherwise)\n";
+        bool latched = false;
+        for (int i = 0; i < 4 && !latched; ++i)
+            latched = render.update(0.2 + 300.0, 300.0, sampleRate, block);
+        if (!latched) {
+            std::cerr << "a sustained run of fast host gaps must latch the render mode "
+                         "(head of the export stays dry otherwise)\n";
             return false;
         }
         // a blocking render keeps measuring tiny host gaps, so the mode must not drop out
@@ -104,7 +140,7 @@ bool checkRenderPacing()
         }
     }
 
-    // 4. back to realtime pacing must release the mode
+    // 5. back to realtime pacing must release the mode
     {
         rvc::RenderPacingDetector resumed;
         for (int i = 0; i < 20; ++i)
@@ -120,6 +156,50 @@ bool checkRenderPacing()
 
     std::cout << "render pacing detection OK\n";
     return true;
+}
+
+/** The input backlog watchdog of the bridge must not trim a pipeline that is simply keeping up: what
+    one worker block plus one host callback can leave in the ring has to stay under the limit, and the
+    amount a render is allowed to queue has to stay under it as well (every trim is a flush, and a flush
+    is a dry patch of prefill length). */
+bool checkBacklogWatchdog()
+{
+    struct Case { std::size_t block; std::size_t prefill; std::size_t hostBlock; };
+    const Case cases[] = {
+        {6240, 6720, 512},
+        {6240, 6720, 1024},
+        {6240, 6720, 2048},
+        {6240, 6720, 4096},
+        {960, 1440, 1024},
+        {48000, 48480, 4096},
+    };
+
+    bool ok = true;
+    const auto fail = [&ok](const char* message) {
+        std::cerr << message << '\n';
+        ok = false;
+    };
+
+    for (const Case& entry : cases) {
+        const std::size_t limit = rvc::inputBacklogLimitFrames(entry.prefill, entry.block, entry.hostBlock);
+        const std::size_t healthy = entry.block + entry.hostBlock;   // most the ring holds when keeping up
+        if (healthy > limit) {
+            std::cerr << "block=" << entry.block << " hostBlock=" << entry.hostBlock
+                      << ": a healthy pipeline would be trimmed (limit " << limit << " < " << healthy << ")\n";
+            fail("input backlog watchdog trims a pipeline that keeps up");
+        }
+        if (entry.prefill > limit) {
+            fail("input backlog watchdog would trim what a render is allowed to queue");
+        }
+    }
+
+    // an unknown host block size still leaves a sane floor instead of a razor thin limit
+    if (rvc::inputBacklogLimitFrames(6720, 6240, 0) < 6720 + 4096)
+        fail("the watchdog needs a floor when the host block size is unknown");
+
+    if (ok)
+        std::cout << "input backlog watchdog OK\n";
+    return ok;
 }
 
 /** The model / index folder browser needs a reliable extension filter: only plain files whose
@@ -217,6 +297,8 @@ int main()
             return EXIT_FAILURE;
     }
     if (!checkRenderPacing())
+        return EXIT_FAILURE;
+    if (!checkBacklogWatchdog())
         return EXIT_FAILURE;
     if (!checkFileScan())
         return EXIT_FAILURE;

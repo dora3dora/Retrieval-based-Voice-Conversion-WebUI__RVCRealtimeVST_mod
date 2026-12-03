@@ -30,6 +30,23 @@ if ($LASTEXITCODE -ne 0) {
     throw "Latency / render pacing / folder scan test failed with exit code $LASTEXITCODE"
 }
 
+# The gate and parameter regression checks only need numpy (the parameter one needs plain Python),
+# so they run without CUDA and without an RVC installation.
+$PythonCommand = Get-Command python -ErrorAction SilentlyContinue
+if (-not $PythonCommand) {
+    $PythonCommand = Get-Command python3 -ErrorAction SilentlyContinue
+}
+if ($PythonCommand) {
+    foreach ($PythonTest in @("test-gate.py", "test-params.py")) {
+        & $PythonCommand.Source (Join-Path $PSScriptRoot $PythonTest)
+        if ($LASTEXITCODE -ne 0) {
+            throw "$PythonTest failed with exit code $LASTEXITCODE"
+        }
+    }
+} else {
+    Write-Warning "Python was not found on PATH; the gate and parameter tests were skipped."
+}
+
 & (Join-Path $Build "Release\rvc-vst2-smoke.exe") (Join-Path $Dist "RVC Realtime.dll")
 if ($LASTEXITCODE -ne 0) {
     throw "VST2 smoke test failed with exit code $LASTEXITCODE"

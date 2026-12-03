@@ -8,8 +8,8 @@ $Vst2Source = Join-Path $ThirdParty "vst2sdk"
 $Vst2Compat = Join-Path $ThirdParty "vst2-compat\aeffectx.h"
 
 $ExpectedCommits = [ordered]@{
-    $IPlug2 = "5c2df9dce3f5258acfeff3846a6a9563f382212c"
-    $Vst3Source = "58f8da7936800732561402d7936584ca4505de07"
+    $IPlug2 = "bae0ef8dae862d181e19abfbe38fcab24e36db8e"
+    $Vst3Source = "3cdf9ca5d1f5b1b21e0a86832aa4abe55607bd96"
     $Vst2Source = "339d4f31590bf77c0d0d248e09a380ac6285e069"
 }
 

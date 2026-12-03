@@ -5,8 +5,10 @@
 #include "FileScan.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cwctype>
 #include <functional>
@@ -29,17 +31,79 @@ const IColor kText = IColor(255, 233, 232, 226);
 const IColor kMuted = IColor(255, 152, 155, 155);
 const IColor kAccent = IColor(255, 41, 151, 126);
 const IColor kAmber = IColor(255, 230, 160, 48);
+/** Warning colours for the controls that need the Python worker to restart: moving them switches the
+    engine off, so they must not look like the live parameters (pitch, formant, gate, mix, sync). */
+const IColor kWarnAccent = IColor(255, 193, 58, 50);
+const IColor kWarnText = IColor(255, 246, 150, 140);
+const IColor kWarnLabel = IColor(255, 226, 120, 110);
+/** Status badge backgrounds: green once the worker converts audio, amber while it is starting or
+    loading a model. ENGINE OFF and errors keep the plain header (no badge). */
+const IColor kReadyBackground = IColor(255, 116, 198, 132);
+const IColor kLoadingBackground = IColor(255, 236, 190, 92);
+/** ENGINE button states. The theme fills a pressed vector control with kPR (= kText, near white) and
+    draws its value text in kText too, so the stock look of a boolean toggle is a blank white box: the
+    ENGINE state is drawn explicitly with these colours instead. */
+const IColor kEngineOnBackground = IColor(255, 66, 178, 145);
+const IColor kEngineOnText = IColor(255, 12, 30, 25);
+/** Off is red: the engine being stopped is the state a user has to notice, and it matches the colour
+    of the controls that stop it. */
+const IColor kEngineOffBackground = IColor(255, 168, 52, 44);
+const IColor kEngineOffText = IColor(255, 250, 236, 234);
+const IColor kEngineFrame = IColor(255, 92, 96, 100);
+const IColor kEngineOffFrame = IColor(255, 208, 96, 86);
+/** Status badge of the header: red while the engine is off, green while it converts, amber while it
+    loads. All three stay light enough for the dark header text to remain readable. */
+const IColor kOffBackground = IColor(255, 231, 128, 116);
+
+/** Display scale: 80 % to 200 % in 10 % steps. */
+constexpr int kMinUiScalePercent = 80;
+constexpr int kMaxUiScalePercent = 200;
+constexpr int kUiScaleStepPercent = 10;
 
 /** Offline render timeouts (ms). A render is allowed to run slower than wall clock, so waiting is
-    preferable to dropping audio, but every wait stays bounded so a dead worker cannot hang the host. */
+    preferable to dropping audio, but every wait stays bounded so a dead worker cannot hang the host.
+    The model load itself is never waited for during live processing (see ProcessBlock). */
 constexpr uint32_t kRenderReadyTimeoutMs = 240000;
+constexpr uint32_t kInferredReadyTimeoutMs = 60000;
 constexpr uint32_t kRenderPushTimeoutMs = 120000;
 constexpr uint32_t kRenderPopTimeoutMs = 120000;
 /** Timeouts used when the render mode was inferred instead of flagged by the host: still long enough
-    to keep a whole export converted, short enough that a misclassification cannot stall for minutes. */
-constexpr uint32_t kInferredReadyTimeoutMs = 60000;
-constexpr uint32_t kInferredPushTimeoutMs = 20000;
-constexpr uint32_t kInferredPopTimeoutMs = 20000;
+    to keep a whole export converted (the render thread is throttled by the worker), short enough that
+    a misclassification cannot stall the audio thread for minutes. */
+constexpr uint32_t kInferredPushTimeoutMs = 10000;
+constexpr uint32_t kInferredPopTimeoutMs = 10000;
+/** Waits used when nothing but a couple of fast host gaps hinted at a render. Two or three callbacks
+    arriving back to back also happen in ordinary playback (transport start, a host that re-syncs its
+    device buffer), and blocking the audio callback for seconds then makes the host force quit the
+    plug-in. These values are the ceiling for a live session. */
+constexpr uint32_t kSuspectPushTimeoutMs = 200;
+constexpr uint32_t kSuspectPopTimeoutMs = 200;
+/** Time to wait for the pipeline flush requested by OnReset. Only a render waits here at all; an
+    inferred render gets the shorter bound so a misdetection cannot stall an export for minutes. */
+constexpr uint32_t kRenderResetTimeoutMs = 5000;
+constexpr uint32_t kInferredResetTimeoutMs = 1500;
+/** Minimum delay between two latency reports to the host. A host has to re-read the compensation and
+    (VST2) may rebuild its internal buffers for this plug-in, so a slider sweep must not turn that
+    into a message storm. */
+constexpr int kLatencyApplyGapMs = 300;
+/** No ProcessBlock for this long means the host is not rendering: the safest moment for a latency
+    report. A pending change is still applied after kLatencyMaxWaitMs even while rendering, otherwise
+    a DAW that keeps the plugin running would never see it. */
+constexpr long long kHostIdleMs = 60;
+constexpr long long kLatencyMaxWaitMs = 5000;
+/** A latency value is only sent once it has not moved for this long. Dragging SYNC produces a
+    controller message per step; every one of them would otherwise make the host re-position the
+    plug-in, and each re-position is a chance to hear a click or a jump. */
+constexpr long long kLatencySettleMs = 300;
+/** Notch that covers a latency report which could not wait for a host gap (ms). */
+constexpr int kLatencyDipMs = 90;
+/** Upper bound for the fade out of the converted signal while the worker is about to restart its
+    chain. The fade normally ends as soon as the restart is announced; this bound only makes the
+    signal come back when nothing was restarted after all (the control moved within one step). */
+constexpr int kWetFadeMs = 3000;
+/** Formant step the worker quantizes to (worker/rvc_worker.py FORMANT_STEP_SEMITONES, and the step of
+    the plug-in parameter). A move inside one of these steps never restarts the chain. */
+constexpr double kWetFadeFormantStepSemitones = 0.5;
 
 std::wstring SettingsFilePath(const bool createDirectory)
 {
@@ -105,6 +169,19 @@ std::string ParentDirectory(const std::string& filePath)
   return separator == std::string::npos ? std::string() : filePath.substr(0, separator);
 }
 
+/** Case insensitive comparison of two file base names. Windows names are compared this way, and the
+    extension matching of the folder scans is case insensitive too. */
+bool NamesMatch(const std::string& left, const std::string& right)
+{
+  if (left.size() != right.size())
+    return false;
+  for (std::size_t i = 0; i < left.size(); ++i) {
+    if (std::tolower(static_cast<unsigned char>(left[i])) != std::tolower(static_cast<unsigned char>(right[i])))
+      return false;
+  }
+  return true;
+}
+
 bool Is64BitExecutable(const std::string& path)
 {
   DWORD binaryType = 0;
@@ -141,6 +218,36 @@ IVStyle MakeStyle()
     .WithDrawShadows(false)
     .WithDrawFrame(false);
 }
+
+/** Style of every control whose change requires a worker restart (Block, Crossfade, Context, and the
+    path buttons). Reddish so a user can see at a glance which handles switch the engine off. */
+IVStyle MakeRestartStyle()
+{
+  return MakeStyle()
+    .WithColor(kFG, kWarnAccent)
+    .WithColor(kPR, kText)
+    .WithLabelText(IText(13.f, kText, "Roboto-Regular", EAlign::Center))
+    .WithValueText(IText(13.f, kText, "Roboto-Regular", EAlign::Center, EVAlign::Bottom));
+}
+
+/** Marks the whole scope as realtime context: iPlug2 may deliver parameter changes on the audio
+    thread, and the plugin must not react to them with host or UI calls from there. */
+class AudioCallbackScope
+{
+public:
+  explicit AudioCallbackScope(std::atomic<int>& depth) : mDepth(depth)
+  {
+    mDepth.fetch_add(1, std::memory_order_seq_cst);
+  }
+
+  ~AudioCallbackScope() { mDepth.fetch_sub(1, std::memory_order_seq_cst); }
+
+  AudioCallbackScope(const AudioCallbackScope&) = delete;
+  AudioCallbackScope& operator=(const AudioCallbackScope&) = delete;
+
+private:
+  std::atomic<int>& mDepth;
+};
 
 enum EParamMenuItems { kMenuResetToDefault = 0, kMenuEnterValue = 1 };
 
@@ -197,10 +304,21 @@ public:
   void OnContextSelection(int itemSelected) override { HandleParamContextSelection(this, itemSelected); }
 };
 
-class RVCToggleControl final : public IVToggleControl
+/** ENGINE on/off button.
+    The stock IVToggleControl derives its look from the control's own value and fills the "on" state
+    with the kPR colour, which is kText (near white) in this theme, while the ON/OFF text is drawn in
+    kText as well. Whenever the parameter changes behind the control's back - the engine is switched
+    off automatically as soon as a change requires a worker restart, and hosts can automate it too -
+    the button was left as a white box with no readable caption. This control paints its whole area
+    itself and asks the parameter for the state, so the display cannot disagree with the engine. */
+class RVCEngineToggleControl final : public IVToggleControl
 {
 public:
-  using IVToggleControl::IVToggleControl;
+  RVCEngineToggleControl(const IRECT& bounds, int paramIdx, const char* label, const IVStyle& style)
+  : IVToggleControl(bounds, paramIdx, label, style)
+  , mCaption(label)
+  {
+  }
 
   void OnMouseDblClick(float x, float y, const IMouseMod&) override
   {
@@ -209,6 +327,39 @@ public:
 
   void CreateContextMenu(IPopupMenu& menu) override { BuildParamContextMenu(menu, GetParam()); }
   void OnContextSelection(int itemSelected) override { HandleParamContextSelection(this, itemSelected); }
+
+  /** the complete card reacts, not only the inner state display */
+  bool IsHit(float x, float y) const override { return mRECT.Contains(x, y); }
+
+  void Draw(IGraphics& g) override
+  {
+    const bool on = EngineIsOn();
+    g.FillRect(kPanel, mRECT);
+
+    // Caption above, state button below (the caption used to sit under the button).
+    const IRECT card = mRECT.GetPadded(-6.f);
+    const IRECT caption(card.L, card.T, card.R, card.T + 16.f);
+    const IRECT state(card.L, caption.B + 3.f, card.R, card.B);
+
+    g.FillRoundRect(on ? kEngineOnBackground : kEngineOffBackground, state, 5.f);
+    g.DrawRoundRect(mMouseIsOver ? kText : (on ? kEngineFrame : kEngineOffFrame), state, 5.f);
+    g.DrawText(IText(16.f, on ? kEngineOnText : kEngineOffText, "Roboto-Regular", EAlign::Center, EVAlign::Middle),
+               on ? mOnText.Get() : mOffText.Get(), state);
+    g.DrawText(IText(11.f, on ? kMuted : kWarnLabel, "Roboto-Regular", EAlign::Center, EVAlign::Middle),
+               mCaption.Get(), caption);
+  }
+
+private:
+  /** The parameter is the single source of truth for the visible state. */
+  bool EngineIsOn() const
+  {
+    const IParam* pParam = GetParam();
+    if (pParam != nullptr)
+      return pParam->GetNormalized() > 0.5;
+    return GetValue() > 0.5;
+  }
+
+  WDL_String mCaption;
 };
 
 class RVCMenuButtonControl final : public IVMenuButtonControl
@@ -269,6 +420,186 @@ private:
   bool mRightClick = false;
 };
 
+/** Push button of the INDEX row. Left click opens the file dialog filtered on *.index so an index
+   file can be picked on its own, independently of the model folder button; right click re-scans the
+   index folder used last time and applies the *.index whose base name matches the current model.
+   Same pressed look handling as RVCActionButtonControl. */
+class RVCIndexFileControl final : public RVCActionButtonControl
+{
+public:
+  RVCIndexFileControl(const IRECT& bounds, const char* label, const IVStyle& style, std::function<void(bool)> action)
+  : RVCActionButtonControl(bounds, [this](IControl*) { mAction(mRightClick); }, label, style)
+  , mAction(std::move(action))
+  {
+  }
+
+  void OnMouseDown(float x, float y, const IMouseMod& mod) override
+  {
+    mRightClick = mod.R != 0;
+    RVCActionButtonControl::OnMouseDown(x, y, mod);
+  }
+
+private:
+  std::function<void(bool)> mAction;
+  bool mRightClick = false;
+};
+
+/** Status readout of the header. It draws a coloured badge behind the text: red while the engine is
+   off, amber while the worker starts or loads a model and green once it converts audio. Errors keep the
+   plain header, exactly as before. */
+class RVCStatusControl final : public ITextControl
+{
+public:
+  enum EBadge {
+    kBadgeNone = 0,     // configuration error: header as before
+    kBadgeReady,        // the worker converts audio
+    kBadgeLoading,      // starting, loading a model, retrying
+    kBadgeOff           // the engine is not running
+  };
+
+  RVCStatusControl(const IRECT& bounds, const char* str, const IText& text)
+  : ITextControl(bounds, str, text)
+  {
+  }
+
+  void SetBadge(const EBadge badge)
+  {
+    if (mBadge == badge)
+      return;
+    mBadge = badge;
+    SetDirty(false);
+  }
+
+  void Draw(IGraphics& g) override
+  {
+    if (mBadge != kBadgeNone)
+      g.FillRect(BadgeColor(mBadge), mRECT.GetPadded(-2.f));
+    ITextControl::Draw(g);
+  }
+
+private:
+  static const IColor& BadgeColor(const EBadge badge)
+  {
+    switch (badge) {
+      case kBadgeReady:  return kReadyBackground;
+      case kBadgeLoading:return kLoadingBackground;
+      case kBadgeOff:    return kOffBackground;
+      default:           return kHeaderColor;    // never used: kBadgeNone draws nothing
+    }
+  }
+
+  EBadge mBadge = kBadgeNone;
+};
+
+/** The header bar carries the display scale selector: a right click anywhere inside it opens a menu
+    with the supported percentages. The control does not draw a panel (the header panel underneath it
+    does) - it draws the current scale readout and claims the mouse for the whole header, so no header
+    label can swallow the click.
+
+    The menu is shown when the button is released rather than when it is pressed: IGraphicsWin runs the
+    platform menu synchronously inside the call (TrackPopupMenu), and while the right button is still
+    down the pending release message closes the menu again before it can be seen. */
+class RVCHeaderScaleControl final : public IControl
+{
+public:
+  RVCHeaderScaleControl(const IRECT& bounds, int percent, std::function<void(int)> onPick)
+  : IControl(bounds)
+  , mOnPick(std::move(onPick))
+  , mPercent(ScalePercentInRange(percent))
+  {
+    SetTooltip("Right-click the header bar to set the display scale of the interface (80% to 200% in 10% steps).");
+  }
+
+  void SetPercent(const int percent)
+  {
+    mPercent = ScalePercentInRange(percent);
+  }
+
+  int GetPercent() const { return mPercent; }
+
+  /** deliberately empty apart from remembering the press: the base implementation would start a text
+      prompt, and the menu belongs on the button release. IGraphicsWin builds the IMouseMod of the
+      release message from the key state bits of WM_*BUTTONUP, where the button flag is already cleared,
+      so the right button cannot be recognised in OnMouseUp - it has to be remembered here. */
+  void OnMouseDown(float x, float y, const IMouseMod& mod) override
+  {
+    mRightPressed = mod.R != 0;
+    if (mRightPressed) {
+      mPressX = x;
+      mPressY = y;
+    }
+  }
+
+  void OnMouseUp(float x, float y, const IMouseMod& mod) override
+  {
+    (void)x;
+    (void)y;
+    (void)mod;
+    if (!mRightPressed)
+      return;
+    mRightPressed = false;
+    OpenMenu(mPressX, mPressY);
+  }
+
+  /** nothing: the header panel underneath draws the bar, this control only carries the click */
+  void Draw(IGraphics& g) override
+  {
+    (void)g;
+  }
+
+private:
+  static int ScalePercentInRange(const int percent)
+  {
+    const int rounded = ((percent + kUiScaleStepPercent / 2) / kUiScaleStepPercent) * kUiScaleStepPercent;
+    return std::clamp(rounded, kMinUiScalePercent, kMaxUiScalePercent);
+  }
+
+  void BuildMenu()
+  {
+    mMenu.Clear();
+    mMenu.SetRootTitle("DISPLAY SCALE");
+    int index = 0;
+    for (int percent = kMinUiScalePercent; percent <= kMaxUiScalePercent; percent += kUiScaleStepPercent, ++index) {
+      WDL_String item;
+      item.SetFormatted(32, "%d%%", percent);
+      mMenu.AddItem(item.Get());
+      if (percent == mPercent)
+        mMenu.CheckItemAlone(index);
+    }
+    mMenu.SetFunction([this](IPopupMenu* pMenu) {
+      if (pMenu == nullptr)
+        return;
+      const int chosen = pMenu->GetChosenItemIdx();
+      if (chosen < 0)
+        return;
+      const int percent = ScalePercentInRange(kMinUiScalePercent + chosen * kUiScaleStepPercent);
+      SetPercent(percent);
+      if (mOnPick)
+        mOnPick(percent);
+    });
+  }
+
+  void OpenMenu(const float x, const float y)
+  {
+    IGraphics* graphics = GetUI();
+    if (graphics == nullptr)
+      return;
+    BuildMenu();
+    // Keep the menu inside the interface: the header reaches to its right edge, and a left aligned
+    // platform menu opened there would run past the window.
+    const float menuWidth = 140.f;
+    const float clampedX = std::min(x, mRECT.R - menuWidth);
+    graphics->CreatePopupMenu(*this, mMenu, clampedX > mRECT.L ? clampedX : mRECT.L, y);
+  }
+
+  IPopupMenu mMenu;
+  std::function<void(int)> mOnPick;
+  int mPercent = 100;
+  bool mRightPressed = false;
+  float mPressX = 0.f;
+  float mPressY = 0.f;
+};
+
 const char* StatusName(const int status)
 {
   switch (status) {
@@ -287,7 +618,9 @@ RVCRealtime::RVCRealtime(const InstanceInfo& info)
 {
   GetParam(kEngine)->InitBool("Engine", false);
   GetParam(kPitch)->InitInt("Pitch", 0, -24, 24, "st");
-  GetParam(kFormant)->InitDouble("Formant", 0.0, -12.0, 12.0, 0.01, "st");
+  // 0.5 semitone steps: RVC derives the synthesis length (and therefore the CUDA graph variant) from
+  // the formant shift, so a finer resolution only buys graph captures, not audible detail.
+  GetParam(kFormant)->InitDouble("Formant", 0.0, -12.0, 12.0, 0.5, "st");
   GetParam(kIndexRate)->InitDouble("Index", 0.0, 0.0, 1.0, 0.001);
   GetParam(kRmsMix)->InitDouble("RMS Mix", 0.5, 0.0, 1.0, 0.001);
   GetParam(kThreshold)->InitDouble("Gate", -60.0, -60.0, 0.0, 0.1, "dB");
@@ -322,31 +655,54 @@ RVCRealtime::RVCRealtime(const InstanceInfo& info)
 
 #if IPLUG_EDITOR
   mMakeGraphicsFunc = [&]() {
-    return MakeGraphics(*this, PLUG_WIDTH, PLUG_HEIGHT, PLUG_FPS,
-                        GetScaleForScreen(PLUG_WIDTH, PLUG_HEIGHT));
+    // The editor opens with the stored display scale: GetScaleForScreen is the factor iPlug2 suggests
+    // for the current display, the percentage chosen by the user multiplies it (IGraphics draw scale).
+    return MakeGraphics(*this, PLUG_WIDTH, PLUG_HEIGHT, PLUG_FPS, TargetDrawScale());
   };
 
   mLayoutFunc = [&](IGraphics* graphics) {
+    // iPlug2 lays the UI out again when its size changes; the controls of this plug-in are static, so
+    // a second pass must not attach them twice.
+    if (graphics->NControls() > 0)
+      return;
     graphics->EnableMouseOver(true);
+    // The interface explains itself through tooltips (including the right-click hint of the header),
+    // and IGraphicsWin only creates its tooltip window when this is on.
+    graphics->EnableTooltips(true);
     graphics->AttachCornerResizer(EUIResizerMode::Scale, false); // drag corner to scale whole UI
     graphics->AttachPanelBackground(kBackground);
     graphics->LoadFont("Roboto-Regular", ROBOTO_FN);
     const IVStyle style = MakeStyle();
+    // Everything that restarts the Python worker (path buttons, Block, Crossfade, Context) is drawn in
+    // the warning colour: moving it switches ENGINE off.
+    const IVStyle restartStyle = MakeRestartStyle();
+    /** panel behind the slider cells that restart the worker, a shade redder than the live ones */
+    const IColor kWarnPanel = IColor(255, 54, 32, 32);
     const IRECT bounds = graphics->GetBounds();
 
-    // Header
+    // Header. A right click anywhere in this bar opens the display scale menu (80% to 200%, 10% steps);
+    // the title itself only carries the tooltip that says so.
     graphics->AttachControl(new IPanelControl(bounds.GetFromTop(86.f), kHeaderColor));
-    graphics->AttachControl(new ITextControl(IRECT(28, 10, 420, 52), "RVC REALTIME",
-                                              IText(28.f, IColor(255, 23, 25, 27), "Roboto-Regular", EAlign::Near)));
+    auto* title = new ITextControl(IRECT(28, 10, 420, 52), "RVC REALTIME",
+                                   IText(28.f, IColor(255, 23, 25, 27), "Roboto-Regular", EAlign::Near));
+    title->SetTooltip("Right-click the header bar to set the display scale of the interface (80% to 200% in 10% steps).");
+    graphics->AttachControl(title);
     graphics->AttachControl(new ITextControl(IRECT(30, 50, 420, 76), "VOICE CONVERSION / CUDA BRIDGE",
                                               IText(12.f, IColor(255, 85, 89, 90), "Roboto-Regular", EAlign::Near)));
-    graphics->AttachControl(new ITextControl(IRECT(560, 16, 750, 42), "ENGINE OFF",
-                                              IText(14.f, IColor(255, 80, 84, 86), "Roboto-Regular", EAlign::Far)), kCtrlStatus);
+    graphics->AttachControl(new RVCStatusControl(IRECT(560, 16, 750, 42), "ENGINE OFF",
+                                              IText(14.f, IColor(255, 80, 84, 86), "Roboto-Regular", EAlign::Center)), kCtrlStatus);
     graphics->AttachControl(new ITextControl(IRECT(560, 42, 750, 66), "0 ms / 0 drop",
                                               IText(12.f, IColor(255, 100, 104, 105), "Roboto-Regular", EAlign::Far)), kCtrlPerformance);
 
+    // Attached last of the header controls so it is the one that receives the right click, whatever is
+    // underneath it. It draws the current percentage and nothing else.
+    graphics->AttachControl(new RVCHeaderScaleControl(bounds.GetFromTop(86.f), mUiScalePercent,
+                                                      [this](const int percent) { SetUiScalePercent(percent); }),
+                            kCtrlUiScale);
+
     // Runtime and model paths. RVC ROOT and PYTHON keep their own file dialog; the model folder is
-    // chosen with a single button that fills both MODEL and INDEX from that folder.
+    // chosen with a single button that fills both MODEL and INDEX from that folder, and INDEX has a
+    // button of its own for picking one *.index file independently.
     const float rowHeight = 36.f;
     auto attachPathRow = [&](const float y, const char* label, const int textTag, const char* initial,
                              const bool withButton) {
@@ -357,7 +713,7 @@ RVCRealtime::RVCRealtime(const InstanceInfo& info)
       graphics->AttachControl(new ITextControl(IRECT(110, y, panelRight - 12.f, y + rowHeight), initial,
                                                 IText(12.f, kText, "Roboto-Regular", EAlign::Near)), textTag);
     };
-    const IVStyle buttonStyle = style.WithLabelText(IText(15.f, kText, "Roboto-Regular", EAlign::Center));
+    const IVStyle buttonStyle = restartStyle.WithLabelText(IText(15.f, kText, "Roboto-Regular", EAlign::Center));
     auto attachButton = [&](const float y, const char* text, const char* tooltip, IActionFunction action) {
       auto* button = new RVCActionButtonControl(IRECT(700.f, y, 750.f, y + rowHeight), action, text, buttonStyle);
       button->SetTooltip(tooltip);
@@ -374,23 +730,30 @@ RVCRealtime::RVCRealtime(const InstanceInfo& info)
 
     attachPathRow(184.f, "MODEL", kCtrlModelName, mModelPath.get_filepart(), true);
     {
-      auto* folderButton = new RVCModelFolderControl(IRECT(700.f, 184.f, 750.f, 184.f + rowHeight), "DIR",
+      auto* folderButton = new RVCModelFolderControl(IRECT(700.f, 184.f, 750.f, 184.f + rowHeight), "...",
                                                      buttonStyle,
                                                      [this](const bool rescanLast) { ChooseModelDirectory(rescanLast); });
       folderButton->SetTooltip("Choose the model folder in the file dialog (pick any *.pth inside it): the first *.pth and the first *.index of that folder are set below. Right-click re-scans the folder used last time.");
       graphics->AttachControl(folderButton);
     }
 
-    attachPathRow(226.f, "INDEX", kCtrlIndexName, mIndexPath.get_filepart(), false);
+    attachPathRow(226.f, "INDEX", kCtrlIndexName, mIndexPath.get_filepart(), true);
+    {
+      auto* indexButton = new RVCIndexFileControl(IRECT(700.f, 226.f, 750.f, 226.f + rowHeight), "...",
+                                                  buttonStyle,
+                                                  [this](const bool rescanLast) { ChooseIndexFile(rescanLast); });
+      indexButton->SetTooltip("Select the *.index file used for retrieval on its own. Right-click re-scans the index folder used last time and applies the *.index whose base name matches the current model.");
+      graphics->AttachControl(indexButton);
+    }
     graphics->AttachControl(new ITextControl(IRECT(96, 266, 750, 290), "Select RVC root and Python runtime",
                                               IText(12.f, kAmber, "Roboto-Regular", EAlign::Near)), kCtrlStatusDetail);
 
-    // 3x3 slider grid
-    struct SliderLayout { int param; const char* label; };
+    // 3x3 slider grid. restart = true marks the controls that stop the engine when moved.
+    struct SliderLayout { int param; const char* label; bool restart; };
     const SliderLayout sliders[] = {
-      {kPitch, "PITCH"}, {kFormant, "FORMANT"}, {kIndexRate, "INDEX"},
-      {kRmsMix, "RMS MIX"}, {kThreshold, "GATE"}, {kDryWet, "MIX"},
-      {kBlockMs, "BLOCK"}, {kCrossfadeMs, "CROSSFADE"}, {kExtraMs, "CONTEXT"}
+      {kPitch, "PITCH", false}, {kFormant, "FORMANT", false}, {kIndexRate, "INDEX", false},
+      {kRmsMix, "RMS MIX", false}, {kThreshold, "GATE", false}, {kDryWet, "MIX", false},
+      {kBlockMs, "BLOCK", true}, {kCrossfadeMs, "CROSSFADE", true}, {kExtraMs, "CONTEXT", true}
     };
     const float gridLeft = 30.f, gridTop = 300.f;
     const float cellWidth = 226.f, cellHeight = 74.f;
@@ -402,8 +765,13 @@ RVCRealtime::RVCRealtime(const InstanceInfo& info)
       const float y = gridTop + row * (cellHeight + gapY);
       const IRECT cell(x, y, x + cellWidth, y + cellHeight);
       graphics->AttachControl(new IPanelControl(cell, kPanel));
-      graphics->AttachControl(new RVCSliderControl(cell.GetPadded(-8.f), sliders[i].param,
-                                                   sliders[i].label, style, true, EDirection::Horizontal));
+      auto* slider = new RVCSliderControl(cell.GetPadded(-8.f), sliders[i].param,
+                                          sliders[i].label,
+                                          sliders[i].restart ? restartStyle : style,
+                                          true, EDirection::Horizontal);
+      if (sliders[i].restart)
+        slider->SetTooltip("Red controls restart the Python worker: ENGINE switches off automatically, switch it back on to apply the new latency.");
+      graphics->AttachControl(slider);
     }
 
     // Bottom row: F0 method, output gain, sync offset, engine toggle. The sliders need the extra
@@ -417,9 +785,9 @@ RVCRealtime::RVCRealtime(const InstanceInfo& info)
     graphics->AttachControl(new RVCSliderControl(IRECT(266, bottomY + 2, 424, bottomY + bottomHeight - 2), kOutputGain,
                                                  "OUTPUT", style, true, EDirection::Horizontal));
     graphics->AttachControl(new RVCSliderControl(IRECT(432, bottomY + 2, 580, bottomY + bottomHeight - 2), kSyncOffset,
-                                                 "SYNC", style, true, EDirection::Horizontal));
-    graphics->AttachControl(new RVCToggleControl(IRECT(600, bottomY, 750, bottomY + bottomHeight), kEngine,
-                                                 "ENGINE", style));
+                                                 "SYNC OFFSET", style, true, EDirection::Horizontal));
+    graphics->AttachControl(new RVCEngineToggleControl(IRECT(600, bottomY, 750, bottomY + bottomHeight), kEngine,
+                                                       "ENGINE", style), kCtrlEngineToggle);
     graphics->AttachControl(new ITextControl(IRECT(30, 612, 750, 628), "",
                                              IText(11.f, kMuted, "Roboto-Regular", EAlign::Near)), kCtrlLatencyInfo);
   };
@@ -434,37 +802,58 @@ void RVCRealtime::OnReset()
   mWorker.setSampleRate(sampleRate);
   ResizeBuffers(blockSize, sampleRate);
   SyncParametersToWorker();
-  ApplyLatency();
+  // The pipeline is flushed below and every priming counter was just reset by ResizeBuffers, so a
+  // fade that was armed for an earlier chain restart has nothing left to hide. Keeping it would keep
+  // the wet branch away for seconds after the transport started.
+  mWetFadeFrames.store(0, std::memory_order_relaxed);
+  mReprimeEpoch = mWorker.reprimeEpoch();
+  // OnReset runs while the host is (re)setting up the processing, which is the safe point for a
+  // latency report; the engine state decides whether the value is 0 or the chain delay.
+  ApplyLatency(true);
   mWorker.requestStreamReset();
-}
-
-void RVCRealtime::ApplyLatency()
-{
-  const double sampleRate = GetSampleRate() > 0.0 ? GetSampleRate() : 48000.0;
-  // Chain delay = what the audio really spends inside the plugin (prefill + SOLA overlap + search).
-  // The dry path is aligned to it, so dry/wet stay coherent no matter what is reported to the host.
-  const int chain = static_cast<int>(mWorker.plannedLatencyFrames());
-  const int offset = static_cast<int>(std::llround(GetParam(kSyncOffset)->Value() * 0.001 * sampleRate));
-  mTargetDelayFrames.store(chain, std::memory_order_relaxed);
-
-  const int reported = std::max(0, chain + offset);
-  mReportedLatencyFrames = reported;
-  SetLatency(reported);
-  // Report enough tail so the host keeps rendering after the last input: the pipeline still holds the
-  // prefill plus up to one block of audio, and a render that ends early would lose that.
-  const int tail = std::max(reported, chain) + 2 * static_cast<int>(mWorker.blockFrames());
-  SetTailSize(tail);
 }
 
 void RVCRealtime::OnParamChange(const int paramIdx)
 {
   if (paramIdx < 0 || paramIdx >= kNumParams)
     return;
+  // During a parameter replay (constructor, state load, OnReset) the latency is reported explicitly at
+  // a host safe point instead; iPlug2 must not notify a host while the plug-in is being built.
+  const auto requestLatency = [&]() { if (!mSyncingParameters) ApplyLatency(); };
   double value = GetParam(paramIdx)->Value();
   if (paramIdx == kDryWet)
     value /= 100.0;
   if (paramIdx != kEngine && paramIdx != kSyncOffset)
     mWorker.setParameter(static_cast<rvc::ParameterId>(paramIdx), static_cast<float>(value));
+  if (paramIdx == kFormant || paramIdx == kIndexRate || paramIdx == kF0Method) {
+    // These make the worker restart its synthesis chain (new CUDA graph and resampling kernel, faiss
+    // index load, another pitch extractor). Fade the converted signal out here - the worker only
+    // applies the value once the control settled - so the restart and its slow first block are never
+    // heard. Only a change that can actually cause one arms the fade.
+    bool restartExpected = false;
+    if (paramIdx == kFormant) {
+      const int steps = static_cast<int>(std::lround(value / kWetFadeFormantStepSemitones));
+      if (steps != mChainFormantSteps.exchange(steps, std::memory_order_relaxed))
+        restartExpected = true;
+    } else if (paramIdx == kIndexRate) {
+      const int nonzero = value > 0.0005 ? 1 : 0;
+      if (nonzero != mChainIndexNonZero.exchange(nonzero, std::memory_order_relaxed))
+        restartExpected = true;
+    } else {
+      restartExpected = true;
+    }
+    if (restartExpected && !mSyncingParameters && GetParam(kEngine)->Bool() && mWorker.isReady()) {
+      // Arming needs a change that really happened, on a pipeline that really converts:
+      //  * a parameter replay (constructor, OnReset, state recall) sends the values the pipeline is
+      //    already running with. Nothing restarts there, so arming at every OnReset held the
+      //    converted signal back for the whole fade window - the first three seconds of every take
+      //    came out unconverted.
+      //  * with the engine off or the model still loading there is no converted signal to hide, and
+      //    the fade would expire only after the new pipeline is already up and running.
+      const double rate = GetSampleRate() > 0.0 ? GetSampleRate() : 48000.0;
+      mWetFadeFrames.store(static_cast<int>(kWetFadeMs * 0.001 * rate), std::memory_order_relaxed);
+    }
+  }
   if (paramIdx == kEngine) {
     if (value >= 0.5) {
       std::string error;
@@ -473,9 +862,8 @@ void RVCRealtime::OnParamChange(const int paramIdx)
           std::lock_guard<std::mutex> lock(mStateMutex);
           mValidationMessage.Set(error.c_str());
         }
-        GetParam(kEngine)->Set(0.0);
-        SendParameterValueFromAPI(kEngine, 0.0, false);
-        mWorker.setEnabled(false);
+        StopEngineForRestart(nullptr);
+        requestLatency();
         return;
       }
       {
@@ -485,36 +873,44 @@ void RVCRealtime::OnParamChange(const int paramIdx)
       SaveUserConfiguration();
       mActiveBlend = 0.0f;
       mDryWrites = 0;
+      mWetFramesSeen = 0;
       mRenderStalls = 0;
-      // The effective block may have been raised by the measured inference time, so refresh the
-      // latency the host compensates before the pipeline starts.
-      ApplyLatency();
+      // A fade armed by the parameter replay at start-up must not hold the new pipeline back, and the
+      // chain of this engine start is primed by the bridge right away.
+      mWetFadeFrames.store(0, std::memory_order_relaxed);
+      mReprimeEpoch = mWorker.reprimeEpoch();
       mWorker.setEnabled(true);
+      // The chain delay is reported immediately: the through fallback delays the dry signal by the
+      // same amount, so the track stays aligned while the model is still loading.
+      requestLatency();
     } else {
       mWorker.setEnabled(false);
+      requestLatency();
     }
   }
   if (paramIdx == kBlockMs || paramIdx == kCrossfadeMs || paramIdx == kExtraMs) {
     // Latency is only allowed to change while the engine is off: hosts query it once per
     // activation (VST3 has no notification), so a mid-take change would desync the compensation.
+    // These controls are drawn in the warning colour because they stop the engine.
     if (!mSyncingParameters && mWorker.isReady() && GetParam(kEngine)->Bool()) {
-      GetParam(kEngine)->Set(0.0);
-      SendParameterValueFromAPI(kEngine, 0.0, false);
-      mWorker.setEnabled(false);
-      std::lock_guard<std::mutex> lock(mStateMutex);
-      mValidationMessage.Set("Block / Crossfade / Context changed: enable ENGINE again to apply the new latency.");
+      StopEngineForRestart("Block / Crossfade / Context changed: enable ENGINE again to apply the new latency.");
     }
-    ApplyLatency();
+    requestLatency();
   }
   if (paramIdx == kSyncOffset) {
-    // Pure host-facing trim: no pipeline change, so the engine can stay running. VST2 hosts get
-    // audioMasterIOChanged through SetLatency(); VST3 hosts re-read the latency on re-activation.
-    ApplyLatency();
+    // Pure host-facing trim: no pipeline change. Only the reported latency moves, and that is done on
+    // the main thread at a host gap (OnParamChange may arrive on the audio thread), debounced in
+    // ApplyLatency.
+    requestLatency();
   }
 }
 
 void RVCRealtime::ProcessBlock(sample** inputs, sample** outputs, const int nFrames)
 {
+  const AudioCallbackScope audioScope(mAudioDepth);
+  mLastProcessMs.store(static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count()), std::memory_order_relaxed);
+
   const int nIn = NInChansConnected();
   const int nOut = NOutChansConnected();
   if (nFrames <= 0 || nOut <= 0)
@@ -535,18 +931,55 @@ void RVCRealtime::ProcessBlock(sample** inputs, sample** outputs, const int nFra
     }
   };
 
+  // Through output: delay the dry signal by exactly what has been reported to the host, so the
+  // compensation cancels out and an idle engine stays sample aligned with the rest of the project -
+  // including the moments where a new latency value has not reached the host yet.
+  auto through = [&]() {
+    mActiveBlend = std::max(0.0f, mActiveBlend - static_cast<float>(nFrames) / 1024.0f);
+    if (mDryDelay.size() < 4) {
+      passthrough();
+      return;
+    }
+    const int delayLineFrames = std::max(2, static_cast<int>(mDryDelay.size() / 2));
+    const int throughDelay = std::clamp(mReportedLatencyFrames.load(std::memory_order_relaxed), 0, delayLineFrames - 1);
+    RenderThrough(inputs, outputs, nFrames, throughDelay);
+  };
+
   // The host flags offline processing on VST3 (processMode) and VST2 (process level), but some hosts
   // export without doing so. The detector compares the sample advance with wall clock and ignores the
-  // time the plugin itself spends waiting for the worker. renderSuspect() (one fast gap) is enough to
-  // start waiting for the model, so the head of an export is never printed as dry audio again.
+  // time the plugin itself spends waiting for the worker - but only once a render has been established
+  // (see DetectOfflineRender): while the mode is still live, a wait of this plugin is a genuine gap of
+  // the audio thread, and hiding it would turn one host hiccup into a latched render mode.
   const bool hostOffline = GetRenderingOffline();
-  const bool inferredOffline = DetectOfflineRender(nFrames);
-  const bool blockMode = hostOffline || inferredOffline || mPacing.renderSuspect();
-  mRenderMode = blockMode;
+  const bool inferredOffline = DetectOfflineRender(nFrames, hostOffline);
+  const bool suspected = mPacing.renderSuspect();
+  const bool blockMode = hostOffline || inferredOffline || suspected;
+  // Only a flagged or latched render counts as one: a single fast host gap during playback must not
+  // claim "RENDER MODE" in the status line, and it must not change how long the callback waits.
+  mRenderMode = hostOffline || inferredOffline;
+
+  // The bridge sizes its input backlog watchdog with the block this host really uses: what a single
+  // callback leaves in the ring is legitimate and must not be trimmed away (a trim means a pipeline
+  // flush, i.e. a hole in the converted branch). Only the live path needs that: a render paces itself
+  // to the output prefill and never reaches the limit.
+  if (!mRenderMode)
+    mWorker.setHostBlockFrames(static_cast<uint32_t>(nFrames));
+
+  // How long the audio callback is allowed to wait for the worker. Only a host that flags offline
+  // processing, or a render mode that has really latched, justifies waiting for seconds: a single
+  // fast host gap during normal playback must never turn into a stall, because hosts force quit
+  // plug-ins whose callback blocks the audio thread.
+  const uint32_t pushTimeout = hostOffline ? kRenderPushTimeoutMs
+                                           : (inferredOffline ? kInferredPushTimeoutMs : kSuspectPushTimeoutMs);
+  const uint32_t popTimeout = hostOffline ? kRenderPopTimeoutMs
+                                          : (inferredOffline ? kInferredPopTimeoutMs : kSuspectPopTimeoutMs);
+  const uint32_t resetTimeout = hostOffline ? kRenderResetTimeoutMs : kInferredResetTimeoutMs;
 
   if (nFrames > static_cast<int>(mMonoInput.size())) {
-    if (!blockMode) {
-      passthrough();
+    if (!blockMode || !mWorker.isReady()) {
+      // Offline growth of the scratch buffers is only acceptable once the pipeline really runs; while
+      // the model loads there is nothing to convert, so the input is passed through unchanged.
+      through();
       return;
     }
     ResizeBuffers(nFrames, GetSampleRate()); // offline: allocating here is acceptable
@@ -554,32 +987,39 @@ void RVCRealtime::ProcessBlock(sample** inputs, sample** outputs, const int nFra
 
   const bool requested = GetParam(kEngine)->Bool();
   if (!requested) {
-    mActiveBlend = std::max(0.0f, mActiveBlend - static_cast<float>(nFrames) / 1024.0f);
-    passthrough();
+    through();
     return;
   }
 
   bool workerReady = mWorker.isReady();
-  if (!workerReady && blockMode) {
-    // A render must not start before the model is loaded; emitting dry audio for the head of the
-    // export cannot be undone afterwards, so the render thread waits instead.
-    const auto readyWaitBegin = std::chrono::steady_clock::now();
-    workerReady = mWorker.waitUntilReady(hostOffline ? kRenderReadyTimeoutMs : kInferredReadyTimeoutMs);
-    mOwnWaitMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - readyWaitBegin).count();
+  if (!workerReady) {
+    // The model is still loading (or the bridge is restarting). Blocking here was heard as a frozen,
+    // distorted output for the whole load time: the callback stops honouring the device deadline, the
+    // host underruns and repeats a partial buffer. Pass the input through instead and switch to the
+    // converted signal when the worker reports READY.
+    // A render is different: what has been written out dry cannot be redone, so it waits for the
+    // model. The bound is shorter when the render was only inferred, and live playback never waits.
+    if (mRenderMode) {
+      const uint32_t readyTimeout = hostOffline ? kRenderReadyTimeoutMs : kInferredReadyTimeoutMs;
+      const auto readyWaitBegin = std::chrono::steady_clock::now();
+      workerReady = mWorker.waitUntilReady(readyTimeout);
+      mOwnWaitMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - readyWaitBegin).count();
+    }
   }
   if (!workerReady) {
-    mActiveBlend = std::max(0.0f, mActiveBlend - static_cast<float>(nFrames) / 1024.0f);
-    if (blockMode)
+    if (mRenderMode)
       ++mRenderStalls;
-    passthrough();
+    through();
     return;
   }
 
-  if (blockMode) {
+  if (mRenderMode) {
     // OnReset (transport restart, sample rate change, activation) asks for a clean pipeline. A render
-    // must not start on audio left over from the live session, so wait for that flush to land.
+    // must not start on audio left over from the live session, so wait for that flush to land. Live
+    // playback never waits here: a pending flush only costs one through() block, while blocking the
+    // audio thread for the flush retries is what makes hosts drop out.
     const auto resetWaitBegin = std::chrono::steady_clock::now();
-    mWorker.waitForStreamReset(5000);
+    mWorker.waitForStreamReset(resetTimeout);
     mOwnWaitMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - resetWaitBegin).count();
   }
 
@@ -596,8 +1036,6 @@ void RVCRealtime::ProcessBlock(sample** inputs, sample** outputs, const int nFra
   std::size_t wetRead = 0;
   const auto waitBegin = std::chrono::steady_clock::now();
   if (blockMode) {
-    const uint32_t pushTimeout = hostOffline ? kRenderPushTimeoutMs : kInferredPushTimeoutMs;
-    const uint32_t popTimeout = hostOffline ? kRenderPopTimeoutMs : kInferredPopTimeoutMs;
     // maxPendingFrames = 0 keeps at most the output prefill queued, which paces the render thread
     // with the worker and prevents the backlog watchdog from discarding audio of this render.
     if (mWorker.pushInputWait(mMonoInput.data(), static_cast<size_t>(nFrames), pushTimeout))
@@ -611,26 +1049,70 @@ void RVCRealtime::ProcessBlock(sample** inputs, sample** outputs, const int nFra
   mOwnWaitMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waitBegin).count();
 
   const bool useWet = wetRead > 0;
-  if (blockMode && !useWet)
+  // A fallback is a frame count the pipeline could not deliver during a real render. A live session
+  // that runs dry for one block is covered by the crossfade and must not feed this counter: that is
+  // what made the status line read "RENDER MODE (dry fallback xN)" during ordinary playback.
+  if (mRenderMode && wetRead != static_cast<std::size_t>(nFrames))
     ++mRenderStalls;
+  // The worker restarted its synthesis chain (Formant or Index switched, a block was dropped): the
+  // converted audio that comes out now belongs to a timeline that started with the prefill zeros, so
+  // the priming check has to run again. Without this the two timelines are mixed on top of each other,
+  // which is the noise that followed every Formant move. The crossfade factor runs down from here, so
+  // whatever of the old chain is still in the buffers fades out instead of being cut.
+  const uint32_t reprimeEpoch = mWorker.reprimeEpoch();
+  if (reprimeEpoch != mReprimeEpoch) {
+    mReprimeEpoch = reprimeEpoch;
+    mWetFramesSeen = 0;
+    // The restart the fade was waiting for has happened. From here the priming check keeps the crossfade
+    // factor running down, so the converted signal fades out anyway and can come back as soon as the new
+    // chain has run through instead of waiting for the fade window to expire.
+    mWetFadeFrames.store(0, std::memory_order_relaxed);
+  }
+  // A starved pop does not start a new timeline: the chain keeps running, and the priming this counter
+  // guards has already happened. Zeroing it on every gap made one hiccup cost a fresh prefill of the
+  // wet branch, i.e. seconds of unconverted signal. Only a chain restart (the epoch above) or a buffer
+  // reset re-primes.
+  mWetFramesSeen += static_cast<uint64_t>(wetRead);
+  // A freshly started pipeline is primed with prefillFrames of zeros: that is the chain delay the
+  // host compensates. Bringing the wet branch in while those zeros are still coming out would open a
+  // silent hole every time the engine starts, so the crossfade only begins once they have passed.
+  const bool wetPrimed = mWetFramesSeen >= static_cast<uint64_t>(std::max(1u, mWorker.prefillFrames()));
   const bool wetComplete = wetRead == static_cast<size_t>(nFrames);
   if (!wetComplete)
     std::fill(mWetOutput.begin() + static_cast<ptrdiff_t>(wetRead),
               mWetOutput.begin() + nFrames, 0.0f);
 
+  // A parameter change that restarts the chain (Formant, Index) is announced here long before the
+  // worker applies it, so the wet branch can fade out quietly instead of being cut when the pipeline is
+  // re-primed.
+  const int fadeFramesLeft = mWetFadeFrames.load(std::memory_order_relaxed);
+  if (fadeFramesLeft > 0)
+    mWetFadeFrames.store(std::max(0, fadeFramesLeft - nFrames), std::memory_order_relaxed);
+
   const float mix = static_cast<float>(GetParam(kDryWet)->Value() / 100.0);
   const float gain = static_cast<float>(std::pow(10.0, GetParam(kOutputGain)->Value() / 20.0));
   const int maxDelay = std::max(2, static_cast<int>(mDryDelay.size() / 2));
-  const int delay = std::clamp(mTargetDelayFrames.load(std::memory_order_relaxed), 0, maxDelay - 1);
+  // Align the dry branch with the delay of the pipeline that is actually running, not with the one the
+  // configuration would produce: the two differ whenever a change is still waiting for the host, and
+  // mixing a dry signal that was delayed by a different amount is a flam/comb artefact.
+  const int delay = std::clamp(ChainLatencyFrames(), 0, maxDelay - 1);
   const int readPosition = (mDryWritePosition + maxDelay - delay) % maxDelay;
   const bool dryPrimed = mDryWrites >= static_cast<uint64_t>(delay);
   const float blend = mActiveBlend;
 
   // A starved pipeline is never mixed in as silence: the wet branch is dropped and the dry signal
-  // is taken from the delay line (phase correct) or straight through at the start of a take.
-  const float wetWeight = useWet ? blend * mix : 0.0f;
-  const float dryDelayedWeight = useWet ? blend * (1.0f - mix) + (1.0f - blend) : (dryPrimed ? 1.0f : 0.0f);
+  // is taken from the delay line (phase correct) or straight through at the start of a take. While the
+  // crossfade factor is still running out, the frames that are there keep being mixed so the branch
+  // fades instead of being cut.
+  const bool wetActive = useWet && (wetPrimed || blend > 0.0f);
+  const float wetWeight = wetActive ? blend * mix : 0.0f;
+  const float dryDelayedWeight = wetActive ? blend * (1.0f - mix) + (1.0f - blend) : (dryPrimed ? 1.0f : 0.0f);
   const float rawWeight = 1.0f - wetWeight - dryDelayedWeight;
+
+  // A latency report that has to reach the host while it is rendering moves the plug-in inside the
+  // host's timeline. Cover that moment with a short raised cosine notch.
+  int dipLeft = mLatencyDipFrames.load(std::memory_order_relaxed);
+  const int dipTotal = std::max(1, mLatencyDipTotal.load(std::memory_order_relaxed));
 
   for (int frame = 0; frame < nFrames; ++frame) {
     const int write = (mDryWritePosition + frame) % maxDelay;
@@ -642,16 +1124,29 @@ void RVCRealtime::ProcessBlock(sample** inputs, sample** outputs, const int nFra
     const float delayedL = mDryDelay[static_cast<size_t>(read) * 2];
     const float delayedR = mDryDelay[static_cast<size_t>(read) * 2 + 1];
     const float wet = mWetOutput[static_cast<size_t>(frame)] * gain;
-    outL[frame] = static_cast<sample>(rawWeight * dryL + dryDelayedWeight * delayedL + wetWeight * wet);
+    float dip = 1.0f;
+    if (dipLeft > 0) {
+      const float progress = 1.0f - static_cast<float>(dipLeft) / static_cast<float>(dipTotal);
+      const float cosine = std::cos(3.14159265358979323846f * progress);
+      dip = cosine * cosine;
+      --dipLeft;
+    }
+    outL[frame] = static_cast<sample>(dip * (rawWeight * dryL + dryDelayedWeight * delayedL + wetWeight * wet));
     if (outR)
-      outR[frame] = static_cast<sample>(rawWeight * dryR + dryDelayedWeight * delayedR + wetWeight * wet);
+      outR[frame] = static_cast<sample>(dip * (rawWeight * dryR + dryDelayedWeight * delayedR + wetWeight * wet));
   }
+  if (dipLeft != mLatencyDipFrames.load(std::memory_order_relaxed))
+    mLatencyDipFrames.store(std::max(0, dipLeft), std::memory_order_relaxed);
   mDryWritePosition = (mDryWritePosition + nFrames) % maxDelay;
   mDryWrites += static_cast<uint64_t>(nFrames);
-  if (useWet)
-    mActiveBlend = std::min(1.0f, blend + static_cast<float>(nFrames) / 2048.0f);
+  // One target for the crossfade factor instead of separate up/down rules: the wet branch fades out
+  // whenever it is not usable (chain restarting, render falling back to dry) and fades back in when it
+  // is. Every switch of the two branches is therefore a crossfade, never a step.
+  const float targetBlend = (useWet && wetPrimed && fadeFramesLeft <= 0) ? 1.0f : 0.0f;
+  if (blend < targetBlend)
+    mActiveBlend = std::min(targetBlend, blend + static_cast<float>(nFrames) / 2048.0f);
   else
-    mActiveBlend = std::max(0.0f, blend - static_cast<float>(nFrames) / 1024.0f);
+    mActiveBlend = std::max(targetBlend, blend - static_cast<float>(nFrames) / 1024.0f);
 
   // Copy to any extra connected outputs beyond stereo.
   for (int channel = 2; channel < nOut; ++channel)
@@ -659,9 +1154,151 @@ void RVCRealtime::ProcessBlock(sample** inputs, sample** outputs, const int nFra
 }
 #endif
 
+bool RVCRealtime::InAudioThread() const noexcept
+{
+  return mAudioDepth.load(std::memory_order_seq_cst) > 0;
+}
+
+int RVCRealtime::ChainLatencyFrames() const
+{
+  // The chain delay of the pipeline that is really running. While the worker is starting, the value the
+  // configuration will produce is the best estimate; using it for a running pipeline as well would let
+  // the inference jitter move the dry signal away from the converted one.
+  return static_cast<int>(mWorker.isReady() ? mWorker.latencyFrames() : mWorker.plannedLatencyFrames());
+}
+
+int RVCRealtime::DesiredLatencyFrames()
+{
+  // ENGINE off (no model loaded, nothing converted): the host must not compensate anything. Reporting
+  // the chain delay while the plug-in only passed audio through shifted the dry signal by ~190 ms,
+  // which is what made an idle engine sound broken.
+  if (!GetParam(kEngine)->Bool())
+    return 0;
+  // ENGINE on: the chain delay is reported even while the model is still loading, because the through
+  // fallback delays the unconverted signal by exactly what is reported, so the track stays sample
+  // aligned in both states.
+  const double sampleRate = GetSampleRate() > 0.0 ? GetSampleRate() : 48000.0;
+  const int chain = ChainLatencyFrames();
+  const int offset = static_cast<int>(std::llround(GetParam(kSyncOffset)->Value() * 0.001 * sampleRate));
+  return std::max(0, chain + offset);
+}
+
+void RVCRealtime::RequestLatencyApply()
+{
+  const long long nowMs = static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count());
+  if (mLatencyRequestedMs.load(std::memory_order_relaxed) < 0)
+    mLatencyRequestedMs.store(nowMs, std::memory_order_release);
+  mLatencyPending.store(true, std::memory_order_release);
+}
+
+void RVCRealtime::ApplyLatency(const bool force)
+{
+  const long long nowMs = static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count());
+
+  if (InAudioThread()) {
+    // iPlug2 resizes its own bypass compensation delay line in SetLatency() and, on VST2, sends
+    // audioMasterIOChanged to the host. Both allocate and re-enter the host: doing them from the
+    // audio callback is what made hosts force quit the plug-in when SYNC was moved during playback.
+    RequestLatencyApply();
+    return;
+  }
+
+  if (!force) {
+    const bool tooSoon = mLastLatencyApply.time_since_epoch().count() != 0
+        && std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now() - mLastLatencyApply).count() < kLatencyApplyGapMs;
+    const bool hostIdle = nowMs - mLastProcessMs.load(std::memory_order_relaxed) >= kHostIdleMs;
+    const long long requestedMs = mLatencyRequestedMs.load(std::memory_order_relaxed);
+    const bool waitedLongEnough = requestedMs >= 0 && nowMs - requestedMs >= kLatencyMaxWaitMs;
+    if (tooSoon || (!hostIdle && !waitedLongEnough)) {
+      RequestLatencyApply();                       // retried by OnIdle, at the next host gap
+      return;
+    }
+  }
+
+  const int desired = DesiredLatencyFrames();
+  if (desired == mReportedLatencyFrames.load(std::memory_order_relaxed)) {
+    mLatencyPending.store(false, std::memory_order_release);
+    mLatencyRequestedMs.store(-10000, std::memory_order_release);
+    mPendingLatencyFrames = desired;
+    return;
+  }
+
+  // Only a value that stopped moving is worth telling the host about: a report makes the host
+  // re-position the plug-in, so one per step of a dragged slider is one too many.
+  if (!force) {
+    if (desired != mPendingLatencyFrames) {
+      mPendingLatencyFrames = desired;
+      mLatencyStableAt = std::chrono::steady_clock::now() + std::chrono::milliseconds(kLatencySettleMs);
+    }
+    if (std::chrono::steady_clock::now() < mLatencyStableAt) {
+      RequestLatencyApply();
+      return;
+    }
+  }
+  mPendingLatencyFrames = desired;
+  mLastLatencyApply = std::chrono::steady_clock::now();
+  mLatencyPending.store(false, std::memory_order_release);
+  mLatencyRequestedMs.store(-10000, std::memory_order_release);
+
+  // Chain delay = what the audio really spends inside the plugin (prefill + SOLA overlap + search) of
+  // the pipeline that is running. ProcessBlock aligns the dry branch with it, so dry and wet stay
+  // coherent no matter what has been reported to the host.
+  const int chain = ChainLatencyFrames();
+
+  const bool hostRendering = nowMs - mLastProcessMs.load(std::memory_order_relaxed) < kHostIdleMs;
+  mReportedLatencyFrames.store(desired, std::memory_order_relaxed);
+  SetLatency(desired);
+  // Report enough tail so the host keeps rendering after the last input: the pipeline still holds the
+  // prefill plus up to one block of audio, and a render that ends early would lose that.
+  const int tail = std::max(desired, chain) + 2 * static_cast<int>(mWorker.blockFrames());
+  SetTailSize(tail);
+  if (hostRendering && !force) {
+    // This one could not wait for a gap: cover the host re-positioning the plug-in with a short notch.
+    const double rate = GetSampleRate() > 0.0 ? GetSampleRate() : 48000.0;
+    const int dipFrames = std::max(1, static_cast<int>(kLatencyDipMs * 0.001 * rate));
+    mLatencyDipTotal.store(dipFrames, std::memory_order_relaxed);
+    mLatencyDipFrames.store(dipFrames, std::memory_order_relaxed);
+  }
+}
+
+void RVCRealtime::StopEngineForRestart(const char* reason)
+{
+  mWorker.setEnabled(false);
+  if (reason != nullptr) {
+    std::lock_guard<std::mutex> lock(mStateMutex);
+    mValidationMessage.Set(reason);
+  }
+  if (InAudioThread()) {
+    mEngineStopPending.store(true, std::memory_order_release);   // applied by OnIdle
+    return;
+  }
+  mEngineStopPending.store(false, std::memory_order_release);
+  if (!GetParam(kEngine)->Bool())
+    return;
+  // Send the change through the API instead of writing the parameter: iPlug2 then notifies the host and
+  // updates every control linked to the parameter, so the ENGINE button really shows off as well.
+  SendParameterValueFromAPI(kEngine, 0.0, false);
+}
+
 void RVCRealtime::OnIdle()
 {
+  // Deferred work first: it must also happen when the editor is closed. Both items are only allowed
+  // on the main thread, so ProcessBlock / OnParamChange queue them here.
+  if (mEngineStopPending.load(std::memory_order_acquire))
+    StopEngineForRestart(nullptr);
+  if (DesiredLatencyFrames() != mReportedLatencyFrames.load(std::memory_order_relaxed))
+    RequestLatencyApply();
+  if (mLatencyPending.load(std::memory_order_acquire))
+    ApplyLatency();
+
 #if IPLUG_EDITOR
+  if (mUiScalePending) {
+    mUiScalePending = false;
+    ApplyUiScale();
+  }
   if (GetUI() == nullptr)
     return;
   std::string validationMessage, statusNote;
@@ -681,30 +1318,53 @@ void RVCRealtime::OnIdle()
       detailText += " | " + statusNote;
   }
   detailText = ClampLine(detailText, kMaxStatusDetailChars);
-  if (auto* status = GetUI()->GetControlWithTag(kCtrlStatus))
-    status->As<ITextControl>()->SetStr(validationMessage.empty() ? StatusName(mWorker.status()) : "CONFIG ERROR");
+  if (auto* statusControl = GetUI()->GetControlWithTag(kCtrlStatus)) {
+    auto* badge = statusControl->As<RVCStatusControl>();
+    const int workerStatus = mWorker.status();
+    badge->SetStr(validationMessage.empty() ? StatusName(workerStatus) : "CONFIG ERROR");
+    // Badge colour: red while the engine is off, green once the worker really converts audio, amber
+    // while it starts or loads. Configuration errors keep the plain header.
+    RVCStatusControl::EBadge badgeState = RVCStatusControl::kBadgeNone;
+    if (validationMessage.empty()) {
+      if (workerStatus == rvc::kStatusReady)
+        badgeState = RVCStatusControl::kBadgeReady;
+      else if (workerStatus == rvc::kStatusStarting || workerStatus == rvc::kStatusLoading)
+        badgeState = RVCStatusControl::kBadgeLoading;
+      else
+        badgeState = RVCStatusControl::kBadgeOff;
+    }
+    badge->SetBadge(badgeState);
+  }
   if (auto* detail = GetUI()->GetControlWithTag(kCtrlStatusDetail))
     detail->As<ITextControl>()->SetStr(detailText.c_str());
+  const int reportedFrames = mReportedLatencyFrames.load(std::memory_order_relaxed);
+  const int desiredFrames = DesiredLatencyFrames();
   if (auto* performance = GetUI()->GetControlWithTag(kCtrlPerformance))
     performance->As<ITextControl>()->SetStrFmt(96, "%.0f ms inf / %.0f drop / lat %.0f ms",
-        mWorker.inferMs(), mWorker.droppedFrames(), 1000.0 * mReportedLatencyFrames / sampleRate);
+        mWorker.inferMs(), mWorker.droppedFrames(), 1000.0 * reportedFrames / sampleRate);
   if (auto* info = GetUI()->GetControlWithTag(kCtrlLatencyInfo)) {
     char mode[64];
     if (!mRenderMode)
-      snprintf(mode, sizeof(mode), "LIVE MODE");
+      snprintf(mode, sizeof(mode), "  LIVE MODE");
     else if (mRenderStalls > 0)
       snprintf(mode, sizeof(mode), "RENDER MODE (dry fallback x%d)", mRenderStalls);
     else
       snprintf(mode, sizeof(mode), "RENDER MODE");
+    char pending[64];
+    // A latency change is only sent to the host at a safe point; say so instead of looking stuck.
+    if (desiredFrames != reportedFrames)
+      snprintf(pending, sizeof(pending), "   |   want %.0f ms", 1000.0 * desiredFrames / sampleRate);
+    else
+      pending[0] = '\0';
     info->As<ITextControl>()->SetStrFmt(256,
-        "reported %.0f ms = chain %.0f ms + offset %+.0f ms   |   block %.0f ms   |   queue in %d / out %d   |   %s",
-        1000.0 * mReportedLatencyFrames / sampleRate,
-        1000.0 * mWorker.plannedLatencyFrames() / sampleRate,
+        "reported %.0f ms = chain %.0f ms + offset %+.0f ms   |   block %5.0f ms   |   queue in %5d / out %5d   |   %s%s",
+        1000.0 * reportedFrames / sampleRate,
+        1000.0 * ChainLatencyFrames() / sampleRate,
         GetParam(kSyncOffset)->Value(),
         static_cast<double>(mWorker.blockMs()),
         static_cast<int>(mWorker.pendingInputFrames()),
         static_cast<int>(mWorker.pendingOutputFrames()),
-        mode);
+        mode, pending);
   }
 #endif
 }
@@ -713,6 +1373,7 @@ void RVCRealtime::OnUIOpen()
 {
   Plugin::OnUIOpen(); // pushes current param values to the UI controls
   UpdateFileLabels();
+  ApplyUiScale();     // the freshly created editor opens with the stored display scale
 }
 
 bool RVCRealtime::SerializeState(IByteChunk& chunk) const
@@ -759,19 +1420,26 @@ void RVCRealtime::SyncParametersToWorker()
   mSyncingParameters = false;
 }
 
-bool RVCRealtime::DetectOfflineRender(const int nFrames)
+bool RVCRealtime::DetectOfflineRender(const int nFrames, const bool hostOffline)
 {
   // Some hosts export or freeze without setting the offline process level. Detect the sustained
   // advance of more samples than wall clock passes. Time the plugin spent waiting for the worker is
   // subtracted, otherwise a blocking render would measure as realtime and the mode would flip back
   // and forth (which used to drop the converted signal from the export).
+  //
+  // That subtraction is only allowed once a render has been established (flagged by the host or
+  // already latched). While the mode is still live it hides the audio thread's own stall: a single
+  // host hiccup that makes this plug-in wait then looks like a host that advances faster than wall
+  // clock, latches the render mode and keeps it latched with a run of blocking callbacks - which is
+  // how one dropout used to turn into a long stretch of dry fallbacks during playback.
   const auto now = std::chrono::steady_clock::now();
   double elapsedMs = -1.0;
   if (mLastProcessTime.time_since_epoch().count() != 0)
     elapsedMs = std::chrono::duration<double, std::milli>(now - mLastProcessTime).count();
   mLastProcessTime = now;
 
-  const double ownWaitMs = mOwnWaitMs;
+  const bool renderEstablished = hostOffline || mPacing.offline();
+  const double ownWaitMs = renderEstablished ? mOwnWaitMs : 0.0;
   mOwnWaitMs = 0.0;
   const double sampleRate = GetSampleRate() > 0.0 ? GetSampleRate() : 48000.0;
   return mPacing.update(elapsedMs, ownWaitMs, sampleRate, nFrames);
@@ -787,7 +1455,46 @@ void RVCRealtime::ResizeBuffers(const int blockSize, const double sampleRate)
   mDryDelay.assign(static_cast<size_t>(std::max(1.0, rate * 4.0)) * 2, 0.0f);
   mDryWritePosition = 0;
   mDryWrites = 0;
+  mWetFramesSeen = 0;
   mActiveBlend = 0.0f;
+  // The bridge needs the host block to size its input backlog watchdog: the ring legitimately holds
+  // what one callback can hand over, and trimming that would flush the pipeline over and over. Only
+  // the live block size matters here, so the offline scratch growth is clamped away.
+  mWorker.setHostBlockFrames(static_cast<uint32_t>(std::clamp(blockSize, 1, 16384)));
+}
+
+/** Writes the input back out delayed by delayFrames. The delay line is the one the wet path uses, so
+    the through signal keeps advancing in step with the engine and the switch between both stays
+    click free. */
+void RVCRealtime::RenderThrough(sample** inputs, sample** outputs, const int nFrames, const int delayFrames)
+{
+  const int nIn = NInChansConnected();
+  const int nOut = NOutChansConnected();
+  if (nIn <= 0 || nOut <= 0 || mDryDelay.size() < 4)
+    return;
+
+  const int maxDelay = std::max(2, static_cast<int>(mDryDelay.size() / 2));
+  const int delay = std::clamp(delayFrames, 0, maxDelay - 1);
+  const bool primed = mDryWrites >= static_cast<uint64_t>(delay);
+  const sample* inL = inputs[0];
+  const sample* inR = inputs[nIn > 1 ? 1 : 0];
+
+  for (int frame = 0; frame < nFrames; ++frame) {
+    const int write = (mDryWritePosition + frame) % maxDelay;
+    const int read = (mDryWritePosition + frame + maxDelay - delay) % maxDelay;
+    const float dryL = static_cast<float>(inL[frame]);
+    const float dryR = static_cast<float>(inR[frame]);
+    mDryDelay[static_cast<size_t>(write) * 2] = dryL;
+    mDryDelay[static_cast<size_t>(write) * 2 + 1] = dryR;
+    outputs[0][frame] = static_cast<sample>(primed ? mDryDelay[static_cast<size_t>(read) * 2] : dryL);
+    if (nOut > 1)
+      outputs[1][frame] = static_cast<sample>(primed ? mDryDelay[static_cast<size_t>(read) * 2 + 1] : dryR);
+  }
+  for (int channel = 2; channel < nOut; ++channel)
+    std::memcpy(outputs[channel], outputs[channel & 1], static_cast<size_t>(nFrames) * sizeof(sample));
+
+  mDryWritePosition = (mDryWritePosition + nFrames) % maxDelay;
+  mDryWrites += static_cast<uint64_t>(nFrames);
 }
 
 void RVCRealtime::ChooseRvcRoot(IGraphics* graphics)
@@ -880,6 +1587,100 @@ void RVCRealtime::ApplyModelDirectory(const std::string& directory)
   SetStatusNote(note.Get());
 }
 
+void RVCRealtime::ChooseIndexFile(const bool rescanLastDirectory)
+{
+  std::string directory, indexDirectory;
+  {
+    std::lock_guard<std::mutex> lock(mStateMutex);
+    directory = mIndexBrowseDirectory.GetLength() > 0 ? mIndexBrowseDirectory.Get()
+              : (mModelBrowseDirectory.GetLength() > 0 ? mModelBrowseDirectory.Get() : mRvcRoot.Get());
+    indexDirectory = ParentDirectory(mIndexPath.Get());
+  }
+
+  if (rescanLastDirectory) {
+    // right click: re-scan the index folder that was used last time, no dialog
+    if (directory.empty())
+      directory = indexDirectory;
+    if (!directory.empty())
+      ApplyIndexDirectory(directory);
+    else
+      SetStatusNote("Index folder: none selected.");
+    return;
+  }
+
+  IGraphics* graphics = GetUI();
+  if (graphics == nullptr)
+    return;
+
+  // The same file dialog the "..." buttons use. It starts in the folder that was used last time and
+  // only offers *.index files, so an index can be chosen file by file.
+  WDL_String fileName, path(directory.empty() ? indexDirectory.c_str() : directory.c_str());
+  if (path.GetLength() == 0)
+    path.Set(mRvcRoot.Get());
+  graphics->PromptForFile(fileName, path, EFileAction::Open, "index",
+                          [this](const WDL_String& selected, const WDL_String& selectedDirectory) {
+    if (selected.GetLength() == 0)
+      return;
+    if (selectedDirectory.GetLength() > 0) {
+      std::lock_guard<std::mutex> lock(mStateMutex);
+      mIndexBrowseDirectory.Set(selectedDirectory.Get());
+    }
+    SetIndexPath(selected.Get());
+    SaveUserConfiguration();
+    WDL_String note;
+    note.SetFormatted(240, "index set to %s", FileNameOf(selected.Get()).c_str());
+    SetStatusNote(note.Get());
+  });
+}
+
+void RVCRealtime::ApplyIndexDirectory(const std::string& directory)
+{
+  const std::string folder = TrimTrailingSeparators(directory);
+  if (folder.empty()) {
+    SetStatusNote("Index folder: none selected.");
+    return;
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(mStateMutex);
+    mIndexBrowseDirectory.Set(folder.c_str());
+  }
+
+  // *.index of that folder (alphabetical). RVC sometimes keeps the index in a sub folder
+  // (assets/index/<name>), so a nested search is used when the folder itself has none.
+  mIndexFiles = rvc::ScanDirectoryForExtension(folder, L"index");
+  if (mIndexFiles.empty())
+    mIndexFiles = rvc::ScanDirectoryTreeForExtension(folder, L"index");
+  SaveUserConfiguration();
+
+  if (mIndexFiles.empty()) {
+    SetStatusNote("No *.index found in " + folder);
+    return;
+  }
+
+  // A folder usually holds one index per model: prefer the one named like the selected model.
+  std::string modelBaseName;
+  {
+    std::lock_guard<std::mutex> lock(mStateMutex);
+    modelBaseName = rvc::StripExtension(FileNameOf(mModelPath.Get()));
+  }
+  std::size_t pick = 0;
+  if (!modelBaseName.empty()) {
+    for (std::size_t i = 0; i < mIndexFiles.size(); ++i) {
+      if (NamesMatch(rvc::StripExtension(FileNameOf(mIndexFiles[i])), modelBaseName)) {
+        pick = i;
+        break;
+      }
+    }
+  }
+
+  SetIndexPath(mIndexFiles[pick].c_str());
+  WDL_String note;
+  note.SetFormatted(240, "folder has %d index(es): %s selected",
+                    static_cast<int>(mIndexFiles.size()), FileNameOf(mIndexFiles[pick]).c_str());
+  SetStatusNote(note.Get());
+}
+
 void RVCRealtime::SetRvcRoot(const char* path)
 {
   const std::string root = TrimTrailingSeparators(path != nullptr ? path : "");
@@ -895,7 +1696,7 @@ void RVCRealtime::SetRvcRoot(const char* path)
   }
   mWorker.setPath(rvc::kStateRvcRoot, root.c_str());
   mWorker.setPath(rvc::kStatePythonPath, pythonDetected ? detectedPython.c_str() : "");
-  StopEngineForPathChange();
+  StopEngineForRestart(nullptr);
   UpdateFileLabels();
 }
 
@@ -908,7 +1709,7 @@ void RVCRealtime::SetPythonPath(const char* path)
     mValidationMessage.Set("");
   }
   mWorker.setPath(rvc::kStatePythonPath, value);
-  StopEngineForPathChange();
+  StopEngineForRestart(nullptr);
   UpdateFileLabels();
 }
 
@@ -919,7 +1720,7 @@ void RVCRealtime::SetModelPath(const char* path)
     mModelPath.Set(path);
   }
   mWorker.setPath(rvc::kStateModelPath, path);
-  StopEngineForPathChange();
+  StopEngineForRestart(nullptr);
   UpdateFileLabels();
 }
 
@@ -930,7 +1731,7 @@ void RVCRealtime::SetIndexPath(const char* path)
     mIndexPath.Set(path);
   }
   mWorker.setPath(rvc::kStateIndexPath, path);
-  StopEngineForPathChange();
+  StopEngineForRestart(nullptr);
   UpdateFileLabels();
 }
 
@@ -940,13 +1741,74 @@ void RVCRealtime::SetStatusNote(const std::string& note)
   mStatusNote.Set(note.c_str());
 }
 
-void RVCRealtime::StopEngineForPathChange()
+void RVCRealtime::SetUiScalePercent(const int percent)
 {
-  mWorker.setEnabled(false);
-  if (GetParam(kEngine)->Bool()) {
-    GetParam(kEngine)->Set(0.0);
-    SendParameterValueFromAPI(kEngine, 0.0, false);
+  const int rounded = ((percent + 5) / 10) * 10;
+  const int clamped = std::clamp(rounded, 80, 200);
+  if (clamped == mUiScalePercent)
+    return;
+  mUiScalePercent = clamped;
+  SaveUserConfiguration();
+  SetStatusNote("display scale " + std::to_string(clamped) + "%");
+
+#if IPLUG_EDITOR
+  if (GetUI() != nullptr) {
+    if (auto* header = GetUI()->GetControlWithTag(kCtrlUiScale))
+      header->As<RVCHeaderScaleControl>()->SetPercent(mUiScalePercent);
+    // The choice arrives from inside a popup menu callback: resizing the graphics there would re-enter
+    // the layout while the menu is still alive, so OnIdle performs it.
+    mUiScalePending = true;
   }
+#endif
+}
+
+float RVCRealtime::TargetDrawScale() const
+{
+#if IPLUG_EDITOR
+  const float screenScale = GetScaleForScreen(PLUG_WIDTH, PLUG_HEIGHT);
+  const float factor = screenScale > 0.f ? screenScale : 1.f;
+#else
+  const float factor = 1.f;
+#endif
+  return factor * (static_cast<float>(mUiScalePercent) / 100.f);
+}
+
+void RVCRealtime::ApplyUiScale()
+{
+#if IPLUG_EDITOR
+  IGraphics* graphics = GetUI();
+  if (graphics == nullptr)
+    return;
+  // The display scale lives in the IGraphics draw scale: Resize(logical width, logical height, scale)
+  // is the call the corner resizer performs in EUIResizerMode::Scale, and it changes the size of the
+  // editor window. iPlug2's screen scale (its DPI value) does not - setting it leaves the window the
+  // same size, which is why choosing a percentage appeared to do nothing.
+  const float target = TargetDrawScale();
+  if (target < 0.25f || target > 8.f)
+    return;
+  mUiScaleTarget = target;
+  graphics->Resize(PLUG_WIDTH, PLUG_HEIGHT, target);
+#endif
+}
+
+void RVCRealtime::OnParentWindowResize(const int width, const int height)
+{
+#if IPLUG_EDITOR
+  IGraphics* graphics = GetUI();
+  if (graphics == nullptr)
+    return;
+  if (mUiScaleTarget > 0.f) {
+    // The layout of this plug-in is fixed and the display scale of the title menu is its only size
+    // control. iPlug2 answers a host driven resize with a draw scale of 1 and the logical size of the
+    // host, which would undo that scale, so the stored scale is asserted instead. IGraphics drops a
+    // Resize request that changes nothing, therefore the host echo of the new size ends the exchange.
+    (void)width;
+    (void)height;
+    graphics->Resize(PLUG_WIDTH, PLUG_HEIGHT, mUiScaleTarget);
+    return;
+  }
+  Plugin::OnParentWindowResize(width, height);
+#endif
 }
 
 bool RVCRealtime::ValidateConfiguration(std::string& error) const
@@ -981,12 +1843,18 @@ void RVCRealtime::LoadUserConfiguration()
   const std::string index = ReadSetting(L"IndexPath");
   const std::string modelDir = ReadSetting(L"ModelDir");
   const std::string indexDir = ReadSetting(L"IndexDir");
+  const std::string uiScale = ReadSetting(L"UiScale");
   if (!root.empty()) mRvcRoot.Set(root.c_str());
   if (!python.empty()) mPythonPath.Set(python.c_str());
   if (!model.empty()) mModelPath.Set(model.c_str());
   if (!index.empty()) mIndexPath.Set(index.c_str());
   if (!modelDir.empty()) mModelBrowseDirectory.Set(modelDir.c_str());
   if (!indexDir.empty()) mIndexBrowseDirectory.Set(indexDir.c_str());
+  if (!uiScale.empty()) {
+    const int percent = std::atoi(uiScale.c_str());
+    if (percent >= 80 && percent <= 200)
+      mUiScalePercent = ((percent + 5) / 10) * 10;
+  }
 }
 
 void RVCRealtime::SaveUserConfiguration() const
@@ -1008,6 +1876,9 @@ void RVCRealtime::SaveUserConfiguration() const
   WriteSetting(settingsPath, L"IndexPath", index);
   WriteSetting(settingsPath, L"ModelDir", modelDir);
   WriteSetting(settingsPath, L"IndexDir", indexDir);
+  WDL_String scale;
+  scale.SetFormatted(16, "%d", mUiScalePercent);
+  WriteSetting(settingsPath, L"UiScale", scale.Get());
 }
 
 void RVCRealtime::UpdateFileLabels()

@@ -68,11 +68,12 @@ int main(int argc, char** argv)
     effect->dispatcher(effect, effSetBlockSize, 0, frames, nullptr, 0.0f);
     effect->dispatcher(effect, effMainsChanged, 0, 1, nullptr, 0.0f);
 
-    // Reported latency must be prefill + SOLA overlap + SOLA search. With the defaults
-    // (Block 130 ms, Crossfade 80 ms capped to 40 ms, 48 kHz, no measurements yet):
-    // prefill = 6240 + 480, SOLA = 1920, search = 480.
+    // ENGINE is off in this test, so the plug-in passes audio through and must not ask the host for
+    // any compensation. With ENGINE on, the report is prefill + SOLA overlap + SOLA search, i.e.
+    // 6240 + 480 + 1920 + 480 = 9120 frames at the defaults (48 kHz, Block 130 ms, Crossfade 80 ms
+    // capped to 40 ms) - see rvc-latency-check for that calculation.
     const VstInt32 reportedLatency = effect->initialDelay;
-    constexpr VstInt32 expectedLatency = 6240 + 480 + 1920 + 480;
+    constexpr VstInt32 expectedLatency = 0;
 
     std::vector<float> left(frames);
     std::vector<float> right(frames);
