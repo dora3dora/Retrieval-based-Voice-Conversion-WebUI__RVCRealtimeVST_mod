@@ -8,6 +8,8 @@ Fix: Audio plays with a delay when played back in a DAW<BR>
 Fix: Changes aren't correctly reflected during offline rendering (resulting in silence)<BR>
 Fix: Several UI improvements<BR>
 
+<img width="686" height="552" alt="image" src="https://github.com/user-attachments/assets/f46d40ef-a50d-40a5-84d9-1a5452035a47" />
+<BR><BR><BR>
 =====================================================================
 
 <div align="center">
